@@ -22858,5 +22858,6 @@
       }
     ]
   ],
-  "4ffc7bec32e0b867": ["Éléments de navigation : ", ["enabled"], " sur ", ["total"], " activés"]
+  "4ffc7bec32e0b867": ["Éléments de navigation : ", ["enabled"], " sur ", ["total"], " activés"],
+  "6599f76e35e57f7e": [["count"], " serveurs MCP nécessitent une connexion : ", ["servers"]]
 }
