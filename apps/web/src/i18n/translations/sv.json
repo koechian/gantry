@@ -22604,5 +22604,6 @@
       }
     ]
   ],
-  "4ffc7bec32e0b867": ["Navigeringsposter: ", ["enabled"], " av ", ["total"], " på"]
+  "4ffc7bec32e0b867": ["Navigeringsposter: ", ["enabled"], " av ", ["total"], " på"],
+  "6599f76e35e57f7e": [["count"], " MCP-servrar behöver en inloggning: ", ["servers"]]
 }

@@ -24388,5 +24388,6 @@
       }
     ]
   ],
-  "4ffc7bec32e0b867": ["Elementy nawigacji: włączone ", ["enabled"], " z ", ["total"]]
+  "4ffc7bec32e0b867": ["Elementy nawigacji: włączone ", ["enabled"], " z ", ["total"]],
+  "6599f76e35e57f7e": ["Serwery MCP wymagające logowania (", ["count"], "): ", ["servers"]]
 }
