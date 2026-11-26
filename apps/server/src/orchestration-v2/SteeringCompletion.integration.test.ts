@@ -529,8 +529,9 @@ const nextTurnSelectionHarness = Effect.fn("nextTurnSelectionHarness")(function*
   ) => Effect.Effect<void, ProviderAdapter.ProviderAdapterV2Error> = () => Effect.void,
   extraAdapters: ReadonlyArray<ProviderAdapter.ProviderAdapterV2["Service"]> = [],
   needsOwnTurn?: ProviderAdapter.ProviderAdapterV2["Service"]["needsOwnTurn"],
+  goalDriver = "opencode",
 ) {
-  const driver = ProviderDriverKind.make(nativeGoals === undefined ? "codex" : "opencode");
+  const driver = ProviderDriverKind.make(nativeGoals === undefined ? "codex" : goalDriver);
   const cwd = yield* checkpointWorkspace(name);
   const events = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
   const started: ProviderAdapter.ProviderAdapterV2TurnInput[] = [];
@@ -3174,6 +3175,7 @@ const goalHarness = Effect.fn("goalHarness")(function* (
   name: string,
   nativeGoals?: boolean,
   needsOwnTurn?: ProviderAdapter.ProviderAdapterV2["Service"]["needsOwnTurn"],
+  goalDriver?: string,
 ) {
   const harness = yield* nextTurnSelectionHarness(
     name,
@@ -3185,6 +3187,7 @@ const goalHarness = Effect.fn("goalHarness")(function* (
     undefined,
     [],
     needsOwnTurn,
+    goalDriver,
   );
   const send = (id: string, text: string, delivery: "queue" | "auto", freshContext = false) =>
     Effect.gen(function* () {
@@ -3245,6 +3248,33 @@ it.effect.each([undefined, false, true])(
           queue: nativeGoals === false ? ["queued", "/goal all tests pass"] : ["queued"],
           started: nativeGoals === false ? ["first"] : ["first", "/goal all tests pass"],
           stopRequested: nativeGoals !== false,
+        });
+      }).pipe(Effect.provide(layer));
+    }),
+);
+
+it.effect.each([false, true])(
+  "OMP goal dispatch stops the active turn only with native support: %s",
+  (nativeGoals) =>
+    Effect.gen(function* () {
+      const { steered, layer, startFirstTurn, send, read } = yield* goalHarness(
+        "goal-steer-omp",
+        nativeGoals,
+        undefined,
+        "omp",
+      );
+      yield* Effect.gen(function* () {
+        const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+        const threadId = yield* startFirstTurn;
+        yield* send("queued", "queued", "queue");
+        yield* send("goal", "/goal all tests pass", "auto");
+        yield* worker.drain();
+
+        assert.deepEqual(steered, []);
+        assert.deepEqual(yield* read(threadId), {
+          queue: nativeGoals ? ["queued"] : ["queued", "/goal all tests pass"],
+          started: nativeGoals ? ["first", "/goal all tests pass"] : ["first"],
+          stopRequested: nativeGoals,
         });
       }).pipe(Effect.provide(layer));
     }),
