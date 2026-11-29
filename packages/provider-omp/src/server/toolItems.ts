@@ -6,6 +6,7 @@
 import type { OrchestrationV2FileChangeDetail, OrchestrationV2TurnItem } from "@t3tools/contracts";
 import { mcpToolPresentation } from "@t3tools/provider-core/server/mcpToolPresentation";
 import { isWorkspaceImagePreviewPath } from "@t3tools/shared/filePreview";
+import { formatReadToolLabel, formatSearchToolLabel } from "@t3tools/shared/toolActivity";
 import { structuredPatch } from "diff";
 import * as Predicate from "effect/Predicate";
 
@@ -38,17 +39,41 @@ export type OmpFileChangeBody = Pick<
 
 export type OmpDynamicToolBody = Pick<
   ItemOf<"dynamic_tool">,
-  "type" | "title" | "toolName" | "input" | "output" | "viewedImagePath" | "toolIcon" | "toolSource"
+  | "type"
+  | "title"
+  | "toolName"
+  | "input"
+  | "output"
+  | "viewedImagePath"
+  | "toolIcon"
+  | "toolSource"
+  | "toolSurface"
 >;
 
-export type OmpToolItemBody = OmpCommandExecutionBody | OmpFileChangeBody | OmpDynamicToolBody;
+export type OmpWebSearchBody = Pick<
+  ItemOf<"web_search">,
+  "type" | "title" | "patterns" | "results"
+>;
+
+export type OmpToolItemBody =
+  | OmpCommandExecutionBody
+  | OmpFileChangeBody
+  | OmpDynamicToolBody
+  | OmpWebSearchBody;
 
 /**
  * `tool_command`: a bash call whose first token is a mounted tool command (ast_edit, mcp__…,
  * discoverable host tools); it renders as dynamic_tool. `ask` renders as the form dialog and
  * `todo` as the turn's todo list. A row keeps the kind it was classified with at start.
  */
-export type OmpToolKind = "command" | "tool_command" | "file_change" | "ask" | "todo" | "dynamic";
+export type OmpToolKind =
+  | "command"
+  | "tool_command"
+  | "file_change"
+  | "ask"
+  | "todo"
+  | "web_search"
+  | "dynamic";
 
 /**
  * Built-in tools omp mounts as bash commands: upstream tools declaring `loadMode = "discoverable"`
@@ -94,6 +119,7 @@ const KIND_BY_TOOL_NAME: ReadonlyMap<string, OmpToolKind> = new Map([
   ["write", "file_change"],
   ["ask", "ask"],
   ["todo", "todo"],
+  ["web_search", "web_search"],
 ]);
 
 const FILE_CHANGE_OPERATIONS: ReadonlyMap<string, string> = new Map([
@@ -401,6 +427,7 @@ const BODY_BUILDERS: Readonly<Record<OmpToolKind, (input: OmpToolBodyInput) => O
   file_change: fileChangeBody,
   ask: dynamicBody,
   todo: dynamicBody,
+  web_search: webSearchBody,
   dynamic: dynamicBody,
 };
 
@@ -800,11 +827,133 @@ function dynamicBody(input: OmpToolBodyInput): OmpDynamicToolBody {
   return {
     type: "dynamic_tool",
     ...(toolName === undefined ? { title: null } : toolPresentation(toolName)),
+    ...(toolName === undefined ? {} : builtInToolPresentation(toolName, input.args)),
     toolName: toolName ?? null,
     input: input.args ?? {},
     ...(output === undefined ? {} : { output }),
     ...(viewedImagePath === undefined ? {} : { viewedImagePath }),
   };
+}
+
+type OmpBuiltInPresentation = Partial<
+  Pick<OmpDynamicToolBody, "title" | "toolIcon" | "toolSource" | "toolSurface">
+>;
+
+/** Titles in Claude's wording (`Read …`, `Searched …`) for omp's own tools; others keep their name. */
+const BUILT_IN_PRESENTATIONS: ReadonlyMap<string, (args: unknown) => OmpBuiltInPresentation> =
+  new Map<string, (args: unknown) => OmpBuiltInPresentation>([
+    ["read", readPresentation],
+    ["grep", searchPresentation],
+    ["glob", searchPresentation],
+    ["find", searchPresentation],
+    ["eval", evalPresentation],
+    ["wait", () => ({ title: "Waited for background jobs" })],
+  ]);
+
+function builtInToolPresentation(toolName: string, args: unknown): OmpBuiltInPresentation {
+  return BUILT_IN_PRESENTATIONS.get(toolName)?.(args) ?? {};
+}
+
+function readPresentation(args: unknown): OmpBuiltInPresentation {
+  const path = nonBlank(ompRecordString(args, "path"));
+  return path === undefined ? {} : { title: formatReadToolLabel(path) };
+}
+
+function searchPresentation(args: unknown): OmpBuiltInPresentation {
+  const title = Predicate.isObject(args) ? formatSearchToolLabel({ input: args }) : undefined;
+  return title === undefined ? {} : { title };
+}
+
+/** omp's browser and computer helpers live in eval's prelude (`browser.open`, `tab.goto`, `computer.*`). */
+const EVAL_BROWSER_CALL =
+  /\bbrowser\s*\.\s*(?:open|open_split|tab)\s*\(|\btab\s*\.\s*(?:goto|screenshot|observe|click|type|run|emulate)\s*\(/u;
+const EVAL_COMPUTER_CALL = /\bcomputer\s*\.\s*[A-Za-z_]+\s*\(/u;
+const EVAL_PAGE_URL = /["'`](https?:\/\/[^"'`\s]{1,4000})["'`]/u;
+const OMP_BROWSER_SOURCE = { key: "browser-use:omp", name: "Browser", kind: "browser" } as const;
+const OMP_COMPUTER_SOURCE = {
+  key: "computer-use",
+  name: "Computer Use",
+  kind: "computer",
+} as const;
+
+function evalPresentation(args: unknown): OmpBuiltInPresentation {
+  const code = ompRecordString(args, "code") ?? "";
+  const title = nonBlank(ompRecordString(args, "title"));
+  if (EVAL_COMPUTER_CALL.test(code)) {
+    return {
+      title: title ?? "Computer use",
+      toolSurface: "computer",
+      toolSource: OMP_COMPUTER_SOURCE,
+    };
+  }
+  if (!EVAL_BROWSER_CALL.test(code)) {
+    return { title: title ?? evalLanguageTitle(ompRecordString(args, "language")) };
+  }
+  const pageUrl = EVAL_PAGE_URL.exec(code)?.[1];
+  return {
+    title: title ?? "Browser",
+    toolSurface: "browser",
+    toolSource: OMP_BROWSER_SOURCE,
+    ...(pageUrl === undefined ? {} : { toolIcon: { _tag: "website", pageUrl } }),
+  };
+}
+
+function evalLanguageTitle(language: string | undefined): string {
+  return language === "py" || language === "python" ? "Run Python" : "Run JavaScript";
+}
+
+/** `web_search` keeps its hits in `details.response` (`sources`, then hosted-answer `citations`). */
+const MAX_WEB_SEARCH_RESULTS = 20;
+
+function webSearchBody(input: OmpToolBodyInput): OmpWebSearchBody {
+  const query = nonBlank(ompRecordString(input.args, "query"));
+  const response = ompRecordField(ompRecordField(input.result, "details"), "response");
+  const results = webSearchResults(response);
+  return {
+    type: "web_search",
+    title: query === undefined ? "Web search" : (formatSearchToolLabel({ query }) ?? query),
+    ...(query === undefined ? {} : { patterns: [query] }),
+    ...(results.length === 0 ? {} : { results }),
+  };
+}
+
+function webSearchResults(response: unknown): NonNullable<OmpWebSearchBody["results"]> {
+  const entries = [
+    ...recordArray(ompRecordField(response, "sources")).map((source) =>
+      webSearchResult(source, "snippet"),
+    ),
+    ...recordArray(ompRecordField(response, "citations")).map((citation) =>
+      webSearchResult(citation, "citedText"),
+    ),
+  ];
+  const seen = new Set<string>();
+  const results: Array<NonNullable<OmpWebSearchBody["results"]>[number]> = [];
+  for (const entry of entries) {
+    const key = entry.url ?? entry.title ?? "";
+    if (key === "" || seen.has(key)) continue;
+    seen.add(key);
+    results.push(entry);
+    if (results.length === MAX_WEB_SEARCH_RESULTS) break;
+  }
+  return results;
+}
+
+function webSearchResult(
+  entry: unknown,
+  snippetKey: string,
+): NonNullable<OmpWebSearchBody["results"]>[number] {
+  const url = nonBlank(ompRecordString(entry, "url"));
+  const title = nonBlank(ompRecordString(entry, "title"));
+  const snippet = nonBlank(ompRecordString(entry, snippetKey));
+  return {
+    ...(title === undefined ? {} : { title }),
+    ...(url === undefined ? {} : { url }),
+    ...(snippet === undefined ? {} : { snippet }),
+  };
+}
+
+function recordArray(value: unknown): ReadonlyArray<unknown> {
+  return Array.isArray(value) ? value.filter(Predicate.isObject) : [];
 }
 
 /**
