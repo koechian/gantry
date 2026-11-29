@@ -81,7 +81,7 @@ describe("overlays", () => {
   it.each([
     ["approval-required", "always-ask"],
     ["auto-accept-edits", "write"],
-    ["auto", "always-ask"],
+    ["auto", "yolo"],
     ["full-access", "yolo"],
   ] as const)("maps %s to %s", (runtimeMode, approvalMode) => {
     assert.strictEqual(ompApprovalModeForRuntimeMode(runtimeMode), approvalMode);

@@ -201,6 +201,11 @@ describe("classifyOmpUiRequest approvals", () => {
         "Allow tool: computer\nAction: click\nProvider safety checks:\n1. Malicious instructions",
       override: "provider_check",
     },
+    {
+      fullAccess: true,
+      title: "Allow tool: bash\nReason: Critical pattern detected\nCommand: rm -rf /tmp/x",
+      override: "provider_check",
+    },
   ] as const)(
     "explains a prompt under full access as $override",
     ({ fullAccess, title, override }) => {
