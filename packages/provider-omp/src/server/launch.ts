@@ -243,21 +243,25 @@ function unattendedOmpArguments(
 
 export type OmpApprovalMode = "always-ask" | "write" | "yolo";
 
-/** Runtime modes omp enforces natively; `auto` is not offered (DECISIONS: Approvals). */
+/** Runtime modes omp enforces natively. */
 export const OMP_SUPPORTED_RUNTIME_MODES = [
   "approval-required",
   "auto-accept-edits",
+  "auto",
   "full-access",
 ] as const satisfies ReadonlyArray<RuntimeMode>;
 
+/**
+ * omp's yolo still asks before critical shell commands (`rm -rf /`, `curl | sh`, `mkfs`, …) and
+ * the user's own bash-pattern and tool rules, so it is the routine-actions-only mode `auto` means.
+ */
 const OMP_APPROVAL_MODES: Readonly<Record<RuntimeMode, OmpApprovalMode>> = {
   "approval-required": "always-ask",
   "auto-accept-edits": "write",
-  auto: "always-ask",
+  auto: "yolo",
   "full-access": "yolo",
 };
 
-/** An unoffered stored mode (`auto`) falls back to Supervised, i.e. `always-ask`. */
 export function ompApprovalModeForRuntimeMode(mode: RuntimeMode): OmpApprovalMode {
   return OMP_APPROVAL_MODES[mode];
 }

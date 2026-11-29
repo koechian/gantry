@@ -77,7 +77,7 @@ export type OmpUiRequestPlan =
   | { readonly kind: "ignore" };
 
 export interface OmpUiRequestContext {
-  /** The session runs with `tools.approvalMode: yolo`; residual prompts get a fullAccessOverride. */
+  /** The thread runs in full access; residual yolo prompts get a fullAccessOverride. */
   readonly fullAccess: boolean;
 }
 
@@ -91,6 +91,12 @@ const SESSION_APPROVAL_OPTION = /^Approve \S+ for this session$/;
 const FILE_CHANGE_TOOLS = new Set(["edit", "write", "ast_edit"]);
 /** `extensibility/extensions/wrapper.ts` appends this line, then one row per pending check. */
 const PROVIDER_SAFETY_APPENDIX = "Provider safety checks:";
+/** bash's built-in check for destructive commands, which asks in every approval mode. */
+const CRITICAL_PATTERN_REASON = "Reason: Critical pattern detected";
+const BUILT_IN_SAFETY_LINES: ReadonlySet<string> = new Set([
+  PROVIDER_SAFETY_APPENDIX,
+  CRITICAL_PATTERN_REASON,
+]);
 const QUESTION_HEADER = "Question";
 const PASSWORD_FORM_REASON =
   "omp asked for a password in a form, which T3 Code cannot collect yet. The form was submitted with its defaults.";
@@ -276,9 +282,9 @@ function approvalPrompt(firstLine: string, details: ReadonlyArray<string>): stri
   return prompt === "" ? firstLine : prompt;
 }
 
-/** Under yolo only a policy, a restricted folder or a provider safety check still asks. */
+/** Under yolo only a policy, a restricted folder or one of omp's own safety checks still asks. */
 function fullAccessOverride(details: ReadonlyArray<string>): ProviderApprovalFullAccessOverride {
-  return details.some((line) => line.trim() === PROVIDER_SAFETY_APPENDIX)
+  return details.some((line) => BUILT_IN_SAFETY_LINES.has(line.trim()))
     ? "provider_check"
     : "ask_rule";
 }
