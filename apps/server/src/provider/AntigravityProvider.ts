@@ -46,6 +46,7 @@ import {
 import { resolveUsageLimitsAfterProbe } from "@t3tools/provider-core/server/usageLimits";
 
 import { antigravityThinkingConfig } from "./acp/AntigravityAcpSupport.ts";
+import { liveAntigravityQuota, recordAntigravityQuotaExhausted } from "./antigravityQuotaLimits.ts";
 
 const EMPTY_MODEL_CAPABILITIES = createModelCapabilities({ optionDescriptors: [] });
 const MAX_WORKSPACE_SNAPSHOTS = 32;
@@ -196,6 +197,11 @@ function isMissingInstallation(
     error.operation === "resolve" &&
     /not installed|missing|incomplete|changed on disk|does not publish/i.test(error.detail)
   );
+}
+
+function withoutUsageLimits(draft: ServerProviderDraft): ServerProviderDraft {
+  const { usageLimits: _usageLimits, ...rest } = draft;
+  return rest;
 }
 
 interface AntigravityProviderState {
@@ -408,7 +414,10 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
     const updatedAt = DateTime.formatIso(yield* DateTime.now);
     const applyCheck = (state: AntigravityProviderState) => {
       if (state.authRevision !== before.authRevision) return state;
-      const { message: _previousMessage, ...draft } = state.draft;
+      const { message: _previousMessage, usageLimits: previousLimits, ...draft } = state.draft;
+      const usageLimits = missingInstallation
+        ? undefined
+        : liveAntigravityQuota(previousLimits, Date.parse(updatedAt));
       const previousVersion =
         initialized?.invalidatedVersion === draft.version ? null : draft.version;
       const authenticated = draft.auth.status === "authenticated";
@@ -428,7 +437,7 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
           version: version === "unknown" ? previousVersion : version || previousVersion,
           status: errorMessage ? "error" : authenticated ? "ready" : "warning",
           checkedAt: updatedAt,
-          usageLimits: missingInstallation ? undefined : draft.usageLimits,
+          usageLimits,
           ...(missingInstallation
             ? {
                 models: [],
@@ -685,8 +694,38 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
       : { ...snapshot, skills: resolvedSkills };
   });
 
+  const reportQuotaExhausted = Effect.fn("AntigravityProvider.reportQuotaExhausted")(
+    function* (input: { readonly model: string; readonly resetsAt: string }) {
+      if (!settings.enabled) return;
+      const checkedAt = DateTime.formatIso(yield* DateTime.now);
+      const recorded = yield* SubscriptionRef.modify(metadata, (state) => {
+        if (state.draft.auth.status === "unauthenticated") return [undefined, state] as const;
+        const usageLimits = recordAntigravityQuotaExhausted({
+          limits: state.draft.usageLimits,
+          models: state.draft.models,
+          model: input.model,
+          resetsAt: input.resetsAt,
+          checkedAt,
+        });
+        const draft = usageLimits
+          ? { ...state.draft, usageLimits }
+          : withoutUsageLimits(state.draft);
+        return [usageLimits && { usageLimits, authLabel: draft.auth.label }, { ...state, draft }];
+      });
+      if (recorded === undefined) return;
+      yield* managed.applyUsageLimits({
+        checkedAt: recorded.usageLimits.checkedAt,
+        windows: recorded.usageLimits.windows,
+        complete: true,
+        // A complete report without a label clears the sign-in label on later checks.
+        ...(recorded.authLabel ? { authLabel: recorded.authLabel } : {}),
+      });
+    },
+  );
+
   return {
     snapshot: { ...managed, getSnapshot },
+    reportQuotaExhausted,
     onSessionStarted,
     onConfigOptionsUpdated,
     onAvailableCommands,

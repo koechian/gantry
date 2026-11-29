@@ -153,3 +153,31 @@ export function DitheredMeter({
     <DitherCanvas cellSize={CHART_DOT} className="h-2.25 w-full" label={label} paint={paint} />
   );
 }
+
+/** One segment per day at the meter's height, lit by that day's activity level. */
+export function DitheredDayStrip({
+  levels,
+  color,
+  label,
+}: {
+  readonly levels: readonly number[];
+  readonly color: string;
+  readonly label: string;
+}) {
+  const paint = (grid: DotGrid) => {
+    for (let column = 0; column < grid.columns; column += 1) {
+      const day = Math.floor((column * levels.length) / grid.columns);
+      // The last column of each day stays dark to separate the segments.
+      const endsDay = Math.floor(((column + 1) * levels.length) / grid.columns) !== day;
+      if (endsDay && column < grid.columns - 1) continue;
+      const level = levels[day] ?? 0;
+      const intensity = level === 0 ? METER_EMPTY_INTENSITY : (HEAT_LEVEL_INTENSITY[level] ?? 1);
+      for (let row = 0; row < grid.rows; row += 1) {
+        if (isLit(intensity, column, row)) grid.dot(column, row, level === 0 ? IDLE_COLOR : color);
+      }
+    }
+  };
+  return (
+    <DitherCanvas cellSize={CHART_DOT} className="h-2.25 w-full" label={label} paint={paint} />
+  );
+}
