@@ -1,0 +1,161 @@
+# Builds the customised desktop app from local-build on a macOS runner, signs it with the
+# "T3 Code Local Signing" certificate and publishes it as a release on this fork, where the
+# installed app's updater picks it up. Replaces the build half of update_t3code_build.sh;
+# the sync half (rebase onto upstream, push local-build) runs elsewhere and triggers this.
+#
+# Secrets: LOCAL_SIGNING_P12 (base64 of the exported .p12) and LOCAL_SIGNING_P12_PASSWORD.
+name: Local Build Release
+
+on:
+  push:
+    branches: [local-build]
+  workflow_dispatch:
+
+concurrency:
+  group: local-build-release
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+env:
+  SIGNING_IDENTITY: T3 Code Local Signing
+  RELEASES_KEPT: "3"
+  GH_TOKEN: ${{ github.token }}
+
+jobs:
+  release:
+    if: github.repository == 'koechian/t3code'
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      # As in release-desktop.yml: actions/checkout's cleanup fails on the orphaned gitlinks
+      # in the vendored .repos tree, so check out by hand and leave .repos out.
+      - name: Checkout
+        run: |
+          set -euo pipefail
+          git init .
+          git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
+          git fetch --no-tags --depth=1 origin "$GITHUB_SHA"
+          git sparse-checkout set --no-cone '/*' '!/.repos/'
+          git -c checkout.workers=0 checkout --detach FETCH_HEAD
+
+      # The fork's newest local release names the commit it was built from in its tag.
+      - name: Skip a commit that is already released
+        id: released
+        run: |
+          set -euo pipefail
+          tag="$(gh release list --repo "$GITHUB_REPOSITORY" --limit 20 --json tagName,createdAt \
+            --jq 'map(select(.tagName | test("-local\\."))) | sort_by(.createdAt) | last | .tagName // ""')"
+          released=""
+          if [ -n "$tag" ]; then
+            released="$(gh api "repos/$GITHUB_REPOSITORY/commits/$tag" --jq .sha)"
+          fi
+          if [ "$released" = "$GITHUB_SHA" ]; then
+            echo "Release $tag already covers $GITHUB_SHA."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Setup dependencies
+        if: steps.released.outputs.skip != 'true'
+        uses: ./.github/actions/setup-ci-deps
+
+      - name: Setup Rust
+        if: steps.released.outputs.skip != 'true'
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: stable
+          targets: aarch64-apple-darwin
+
+      # Nairobi time keeps versions increasing across builds made on the Mac before this
+      # workflow existed (they used local time).
+      - name: Build
+        if: steps.released.outputs.skip != 'true'
+        run: |
+          set -euo pipefail
+          base_version="$(jq -r .version apps/desktop/package.json)"
+          version="$base_version-local.$(TZ=Africa/Nairobi date +%Y%m%d%H%M)"
+          echo "BUILD_VERSION=$version" >> "$GITHUB_ENV"
+          rm -rf release
+          CSC_IDENTITY_AUTO_DISCOVERY=false T3CODE_DESKTOP_VERSION="$version" \
+            T3CODE_DESKTOP_UPDATE_REPOSITORY="$GITHUB_REPOSITORY" vp run dist:desktop:dmg
+
+      - name: Import signing certificate
+        if: steps.released.outputs.skip != 'true'
+        env:
+          P12_BASE64: ${{ secrets.LOCAL_SIGNING_P12 }}
+          P12_PASSWORD: ${{ secrets.LOCAL_SIGNING_P12_PASSWORD }}
+        run: |
+          set -euo pipefail
+          keychain="$RUNNER_TEMP/local-signing.keychain-db"
+          keychain_password="$(openssl rand -hex 16)"
+          echo "::add-mask::$keychain_password"
+          printf '%s' "$P12_BASE64" | base64 --decode > "$RUNNER_TEMP/local-signing.p12"
+          security create-keychain -p "$keychain_password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$keychain_password" "$keychain"
+          security import "$RUNNER_TEMP/local-signing.p12" -k "$keychain" -P "$P12_PASSWORD" -T /usr/bin/codesign
+          rm -f "$RUNNER_TEMP/local-signing.p12"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_password" "$keychain" >/dev/null
+          security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
+          # A self-signed certificate is only usable for signing once it is trusted for code signing.
+          security find-certificate -c "$SIGNING_IDENTITY" -p "$keychain" > "$RUNNER_TEMP/local-signing.pem"
+          sudo security add-trusted-cert -d -r trustRoot -p codeSign \
+            -k /Library/Keychains/System.keychain "$RUNNER_TEMP/local-signing.pem"
+          security find-identity -v -p codesigning "$keychain" | grep -F "$SIGNING_IDENTITY"
+          echo "SIGNING_KEYCHAIN=$keychain" >> "$GITHUB_ENV"
+
+      # Same steps as update_t3code_build.sh: replace the ad hoc signature so every build
+      # satisfies the installed app's designated requirement, which the updater checks.
+      - name: Sign archive and write update manifest
+        if: steps.released.outputs.skip != 'true'
+        run: |
+          set -euo pipefail
+          archive="release/T3-Code-$BUILD_VERSION-arm64.zip"
+          [ -f "$archive" ] || { echo "expected archive $archive was not built" >&2; exit 1; }
+          staging="$(mktemp -d)"
+          ditto -x -k "$archive" "$staging"
+          app="$(find "$staging" -maxdepth 1 -name "*.app" -type d | head -1)"
+          codesign --force --deep --keychain "$SIGNING_KEYCHAIN" --sign "$SIGNING_IDENTITY" "$app"
+          codesign --verify --deep --strict "$app"
+          rm -f "$archive"
+          ditto -c -k --sequesterRsrc --keepParent "$app" "$archive"
+          rm -rf "$staging"
+          rm -f release/*.blockmap release/*.dmg release/latest-mac.yml
+          name="$(basename "$archive")"
+          checksum="$(openssl dgst -sha512 -binary "$archive" | openssl base64 -A)"
+          size="$(stat -f %z "$archive")"
+          cat > release/latest-mac.yml <<EOF
+          version: $BUILD_VERSION
+          files:
+            - url: $name
+              sha512: $checksum
+              size: $size
+          path: $name
+          sha512: $checksum
+          releaseDate: '$(date -u +%Y-%m-%dT%H:%M:%S.000Z)'
+          EOF
+
+      - name: Publish release
+        if: steps.released.outputs.skip != 'true'
+        run: |
+          set -euo pipefail
+          git fetch --quiet --depth=1 https://github.com/pingdotgg/t3code.git main
+          gh release create "v$BUILD_VERSION" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --latest \
+            --title "Local build $BUILD_VERSION" \
+            --notes "local-build ${GITHUB_SHA::10} on upstream $(git rev-parse --short=10 FETCH_HEAD)." \
+            "release/T3-Code-$BUILD_VERSION-arm64.zip" release/latest-mac.yml
+          gh release list --repo "$GITHUB_REPOSITORY" --limit 100 --json tagName,createdAt \
+            --jq 'map(select(.tagName | test("-local\\."))) | sort_by(.createdAt) | reverse | .['"$RELEASES_KEPT"':][].tagName' |
+            while read -r tag; do
+              gh release delete "$tag" --repo "$GITHUB_REPOSITORY" --cleanup-tag --yes
+              echo "Removed old release $tag"
+            done
+
+      - name: Remove signing keychain
+        if: always() && env.SIGNING_KEYCHAIN != ''
+        run: |
+          security delete-keychain "$SIGNING_KEYCHAIN" || true
+          sudo security delete-certificate -c "$SIGNING_IDENTITY" /Library/Keychains/System.keychain || true
