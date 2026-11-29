@@ -26,7 +26,8 @@ env:
 jobs:
   release:
     if: github.repository == 'koechian/t3code'
-    runs-on: macos-15
+    # macOS 26 ships Xcode 26, which the Apple Speech helper needs.
+    runs-on: macos-26
     timeout-minutes: 90
     steps:
       # As in release-desktop.yml: actions/checkout's cleanup fails on the orphaned gitlinks
