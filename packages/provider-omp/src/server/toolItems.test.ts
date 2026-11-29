@@ -719,14 +719,14 @@ describe("other tools", () => {
   it("shows a read's display text, and an image read's file instead of its data", () => {
     expect(completed("other-tools", 88, 89).body).toEqual({
       type: "dynamic_tool",
-      title: "read",
+      title: "Read src/app.ts",
       toolName: "read",
       input: { path: "src/app.ts" },
       output: expect.stringMatching(/^export function greet\(name: string\): string \{\n\tconsole/),
     });
     expect(completed("other-tools", 116, 117).body).toEqual({
       type: "dynamic_tool",
-      title: "read",
+      title: "Read pixel.png",
       toolName: "read",
       input: { path: "pixel.png" },
       output: expect.stringMatching(/^Read image file \[image\/png\]/),
@@ -757,6 +757,88 @@ describe("other tools", () => {
       type: "dynamic_tool",
       toolName,
       output,
+    });
+  });
+
+  it.each([
+    ["grep", 146, "Searched console\\.log in src"],
+    ["eval", 367, "Run JavaScript"],
+    ["wait", 316, "Waited for background jobs"],
+  ])("titles %s in plain words", (_toolName, startLine, title) => {
+    const startFrame = start("other-tools", startLine);
+    const kind = classifyOmpTool(startFrame.toolName, startFrame.args, TOOL_COMMANDS);
+    expect(ompToolItemFromStart(startFrame, kind).title).toBe(title);
+  });
+
+  it("shows a browser eval as a browser row with its page and screenshot", () => {
+    expect(completed("eval-browser", 29, 33).body).toMatchObject({
+      type: "dynamic_tool",
+      title: "Open example.com, screenshot, read h1",
+      toolName: "eval",
+      toolSurface: "browser",
+      toolSource: { key: "browser-use:omp", name: "Browser", kind: "browser" },
+      toolIcon: { _tag: "website", pageUrl: "https://example.com" },
+      output: {
+        content: [
+          { type: "text", text: expect.stringContaining("Screenshot 1365x768.") },
+          { type: "image", mimeType: "image/webp" },
+        ],
+      },
+    });
+  });
+
+  it("shows a computer-use eval as a computer row", () => {
+    const body = ompToolItemFromStart(
+      {
+        type: "tool_execution_start",
+        toolCallId: "t",
+        toolName: "eval",
+        args: { language: "py", code: "await computer.click(x=10, y=20)" },
+      },
+      "dynamic",
+    );
+    expect(body).toMatchObject({ title: "Computer use", toolSurface: "computer" });
+  });
+
+  it("renders web_search as a web search row with its query and hits", () => {
+    const startFrame = {
+      type: "tool_execution_start",
+      toolCallId: "ws",
+      toolName: "web_search",
+      args: { query: "effect schema brand" },
+    } as const;
+    const kind = classifyOmpTool(startFrame.toolName, startFrame.args, TOOL_COMMANDS);
+    const source = { title: "Branded types", url: "https://effect.website/docs/brand" };
+    const completion = ompToolItemFromEnd(
+      startFrame,
+      {
+        type: "tool_execution_end",
+        toolCallId: "ws",
+        toolName: "web_search",
+        isError: false,
+        result: {
+          content: [{ type: "text", text: "[1] Branded types" }],
+          details: {
+            response: {
+              provider: "exa",
+              sources: [{ ...source, snippet: "Brands tag a type." }],
+              citations: [source, { url: "https://github.com/Effect-TS/effect", citedText: "x" }],
+            },
+          },
+        },
+      },
+      kind,
+      false,
+    );
+    expect(kind).toBe("web_search");
+    expect(completion.body).toEqual({
+      type: "web_search",
+      title: "Searched effect schema brand",
+      patterns: ["effect schema brand"],
+      results: [
+        { ...source, snippet: "Brands tag a type." },
+        { url: "https://github.com/Effect-TS/effect", snippet: "x" },
+      ],
     });
   });
 
