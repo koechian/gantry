@@ -994,6 +994,8 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
       );
 
       let approvalMode = ompApprovalModeForRuntimeMode(input.runtimePolicy.runtimeMode);
+      // `auto` and full access share yolo; only full access explains a residual prompt as refused.
+      let fullAccess = input.runtimePolicy.runtimeMode === "full-access";
       const writeOverlay = (mode: OmpApprovalMode) =>
         withPlatform(
           writeOmpConfigOverlay(
@@ -3248,7 +3250,7 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
 
       const onUiRequest = (frame: OmpFrameOf<"extension_ui_request">) =>
         Effect.suspend(() => {
-          const plan = classifyOmpUiRequest(frame, { fullAccess: approvalMode === "yolo" });
+          const plan = classifyOmpUiRequest(frame, { fullAccess });
           const handler = uiPlanHandlers[plan.kind] as (
             plan: OmpUiRequestPlan,
           ) => Effect.Effect<void, OmpFrameError>;
@@ -3917,6 +3919,7 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
 
       /** True when it restarted omp, which can move the thread to another session file. */
       const applyRuntimeMode = Effect.fnUntraced(function* (runtimeMode: RuntimeMode) {
+        fullAccess = runtimeMode === "full-access";
         const next = ompApprovalModeForRuntimeMode(runtimeMode);
         if (next === approvalMode) return false;
         const tightened = APPROVAL_MODE_RANK[next] < APPROVAL_MODE_RANK[approvalMode];

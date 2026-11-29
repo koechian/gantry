@@ -750,6 +750,37 @@ describe("OmpAdapterV2", () => {
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
+  it.effect.each([
+    { runtimeMode: "auto", override: undefined },
+    { runtimeMode: "full-access", override: "provider_check" },
+  ] as const)(
+    "runs $runtimeMode as yolo and explains a critical command as $override",
+    ({ runtimeMode, override }) =>
+      Effect.gen(function* () {
+        const path = yield* Path.Path;
+        const fileSystem = yield* FileSystem.FileSystem;
+        const host = yield* ProviderHost.ProviderHost;
+        const fake = yield* makeFakeOmpProcess();
+        const session = yield* openRuntime(fake, { runtimeMode });
+        const overlayPath = ompOverlayPath(path, host.paths.stateDir, SESSION_ID);
+        assert.include(yield* fileSystem.readFileString(overlayPath), 'approvalMode: "yolo"');
+        yield* startTurn(session);
+        yield* fake.takeCommand("prompt");
+
+        yield* fake.emit({
+          ...frames.bashApproval,
+          title: "Allow tool: bash\nReason: Critical pattern detected\nCommand: rm -rf /tmp/x",
+          options: ["Approve", "Deny"],
+        });
+        const item = yield* session.takeEvent(isApprovalItemUpdate);
+
+        assert.strictEqual(
+          item.turnItem.type === "approval_request" ? item.turnItem.fullAccessOverride : null,
+          override,
+        );
+      }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
   it.effect("asks omp's confirm dialog as a question and replies in omp's shape", () =>
     Effect.gen(function* () {
       const fake = yield* makeFakeOmpProcess();
