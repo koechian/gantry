@@ -95,6 +95,99 @@ function permissionRequest(
   };
 }
 
+const quotaErrorStep = (error: string) =>
+  Buffer.from(`Agent execution terminated due to error.\u0012agent executor error: ${error}`);
+
+it.layer(NodeServices.layer)("AntigravityAdapterV2 quota refusals", (it) => {
+  it.effect("reports a quota refusal for the session's selected model only", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const profileDirectory = yield* fs.makeTempDirectoryScoped();
+      const sessionId = "e6aba774-5472-4277-b6ee-27b2e05570a7";
+      const conversations = path.join(profileDirectory, "antigravity-acp", "conversations");
+      yield* fs.makeDirectory(conversations, { recursive: true });
+      const appendTurn = (error: string) => {
+        const database = new NodeSqlite.DatabaseSync(path.join(conversations, `${sessionId}.db`));
+        try {
+          database.exec(
+            "CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, step_type INTEGER, step_payload BLOB)",
+          );
+          const insert = database.prepare(
+            "INSERT INTO steps (step_type, step_payload) VALUES (?, ?)",
+          );
+          insert.run(14, Buffer.from("Run the fixture."));
+          insert.run(17, quotaErrorStep(error));
+        } finally {
+          database.close();
+        }
+      };
+      const reports: Array<{ readonly model: string; readonly resetsAt: string }> = [];
+      const quotaFlavor = makeAntigravityAcpAdapterFlavor({
+        instanceId: ProviderInstanceId.make("antigravity-test"),
+        random: undefined as never,
+        fileSystem: undefined as never,
+        path: undefined as never,
+        host: undefined as never,
+        selfInvocation: undefined as never,
+        makeRuntime: () => Effect.die("not spawned in this test"),
+        withProcess: (_stop, task) => task,
+        defaultModel: Effect.undefined,
+        profileDirectory,
+        onQuotaExhausted: (input) => Effect.sync(() => reports.push(input)),
+      });
+      const turn = Effect.fn("quotaTurn")(function* (error: string) {
+        const check = yield* quotaFlavor.watchPromptOutcome!(sessionId);
+        appendTurn(error);
+        return yield* check({ stopReason: "end_turn" });
+      });
+
+      // Before any model is applied the refusal cannot name a model, so nothing is reported.
+      yield* turn(
+        "Error 429, Message: Quota exhausted., Status: RESOURCE_EXHAUSTED, Details: [map[metadata:map[quotaResetDelay:3600s] reason:QUOTA_EXHAUSTED]]",
+      );
+      assert.deepEqual(reports, []);
+
+      yield* quotaFlavor.applyModelSelection!({
+        runtime: {
+          getConfigOptions: Effect.succeed([
+            {
+              id: "model",
+              name: "Model",
+              category: "model",
+              type: "select",
+              currentValue: "gemini-3.7-flash-high",
+              options: [
+                { value: "gemini-3.7-flash-high", name: "Gemini 3.7 Flash (High)" },
+                { value: "gemini-pro-agent", name: "Gemini 3.1 Pro (High)" },
+              ],
+            },
+          ]),
+          setModel: () => Effect.void,
+          setConfigOption: () => Effect.void,
+        } as unknown as AcpSessionRuntime.AcpSessionRuntime["Service"],
+        startResult: { sessionId } as AcpSessionRuntime.AcpSessionRuntimeStartResult,
+        modelSelection: {
+          instanceId: ProviderInstanceId.make("antigravity-test"),
+          model: "gemini-pro-agent",
+        },
+      });
+      yield* turn(
+        "Error 429, Message: Quota exhausted., Status: RESOURCE_EXHAUSTED, Details: [map[metadata:map[quotaResetDelay:3600s] reason:QUOTA_EXHAUSTED]]",
+      );
+      assert.deepEqual(reports, [
+        { model: "gemini-pro-agent", resetsAt: "1970-01-01T01:00:00.000Z" },
+      ]);
+
+      // A short-term rate limit fails the turn without spending the model's quota.
+      yield* turn(
+        "Error 429, Message: Resource has been exhausted., Status: RESOURCE_EXHAUSTED, Details: [map[reason:RATE_LIMIT_EXCEEDED] map[retryDelay:42s]]",
+      );
+      assert.lengthOf(reports, 1);
+    }),
+  );
+});
+
 describe("AntigravityAdapterV2 flavor", () => {
   it("keeps a successful subagent launch running until the parent turn becomes idle", () => {
     const batch = flavor.extractSubagentUpdate?.({
