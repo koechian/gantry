@@ -3,6 +3,7 @@ import {
   ProviderDriverKind,
   ProviderInstanceId,
   type OrchestrationV2ProviderCapabilities,
+  type OrchestrationV2ProviderFailure,
   type ProviderSetupError,
 } from "@t3tools/contracts";
 import type { SelfInvocation } from "@t3tools/shared/nodeRuntime";
@@ -44,6 +45,7 @@ import {
 } from "../../provider/acp/AntigravityChildWork.ts";
 import { readAntigravityClientTextFile } from "../../provider/acp/AntigravityClientFiles.ts";
 import { watchAntigravityPromptOutcome } from "../../provider/acp/AntigravityTurnOutcome.ts";
+import { antigravityQuotaResetAt } from "../../provider/antigravityQuotaLimits.ts";
 import {
   antigravityApprovalOptions,
   antigravitySwarmAddChildSessionId,
@@ -118,6 +120,10 @@ export interface AntigravityAdapterV2Options {
   readonly continuationRequests?: Parameters<typeof makeAcpAdapterV2>[0]["continuationRequests"];
   /** The agent's GEMINI_HOME. Its session logs show turns that ended on an upstream error. */
   readonly profileDirectory?: string;
+  readonly onQuotaExhausted?: (input: {
+    readonly model: string;
+    readonly resetsAt: string;
+  }) => Effect.Effect<void>;
 }
 
 /**
@@ -161,6 +167,39 @@ export function makeAntigravityAcpAdapterFlavor(
   options: AntigravityAdapterV2Options & AntigravityFlavorServices,
 ): AcpAdapterV2Flavor {
   const { profileDirectory } = options;
+  // A quota refusal names no model, so each session's selected model is kept.
+  const sessionModels = new Map<string, string>();
+  const reportQuotaRefusal = (
+    sessionId: string,
+    outcome: { readonly failure: OrchestrationV2ProviderFailure } | "completed" | undefined,
+  ) => {
+    const resetsAt = typeof outcome === "object" ? antigravityQuotaResetAt(outcome.failure) : null;
+    const model = sessionModels.get(sessionId);
+    if (resetsAt === null || model === undefined || options.onQuotaExhausted === undefined) {
+      return Effect.void;
+    }
+    return options.onQuotaExhausted({ model, resetsAt });
+  };
+  type PromptOutcomeCheck = NonNullable<Parameters<typeof watchAntigravityPromptOutcome>[2]>;
+  // Unwrap turnStart back to the underlying check so AntigravityTurnOutcome finds its baseline.
+  const innerOutcomeChecks = new WeakMap<PromptOutcomeCheck, PromptOutcomeCheck>();
+  const watchPromptOutcome = (
+    directory: string,
+    sessionId: string,
+    turnStart?: PromptOutcomeCheck,
+  ) =>
+    watchAntigravityPromptOutcome(
+      directory,
+      sessionId,
+      turnStart === undefined ? undefined : (innerOutcomeChecks.get(turnStart) ?? turnStart),
+    ).pipe(
+      Effect.map((check) => {
+        const wrapped: PromptOutcomeCheck = (...args) =>
+          check(...args).pipe(Effect.tap((outcome) => reportQuotaRefusal(sessionId, outcome)));
+        innerOutcomeChecks.set(wrapped, check);
+        return wrapped;
+      }),
+    );
   const antigravityClientFileRoots = (cwd: string | null, extraRoots: ReadonlyArray<string>) => [
     ...(cwd === null ? [] : [cwd]),
     ...extraRoots,
@@ -320,8 +359,10 @@ export function makeAntigravityAcpAdapterFlavor(
     ...(options.onSessionEvent === undefined ? {} : { onSessionEvent: options.onSessionEvent }),
     applyModelSelection: Effect.fn("AntigravityAdapterV2.applyModelSelection")(function* ({
       runtime,
+      startResult,
       modelSelection,
     }) {
+      sessionModels.set(startResult.sessionId, modelSelection.model);
       const defaultModel = yield* options.defaultModel;
       return yield* applyAntigravityAcpModelSelection({
         runtime,
@@ -368,7 +409,7 @@ export function makeAntigravityAcpAdapterFlavor(
       ? {}
       : {
           watchPromptOutcome: (sessionId, turnStart) =>
-            watchAntigravityPromptOutcome(profileDirectory, sessionId, turnStart),
+            watchPromptOutcome(profileDirectory, sessionId, turnStart),
           subagentsOutlivingPrompt: ({ sessionId, nativeTaskIds, childSessionIds }) =>
             readAntigravityChildrenAtWork({
               profileDirectory,

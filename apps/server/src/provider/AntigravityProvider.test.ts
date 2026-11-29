@@ -448,6 +448,53 @@ it.layer(layerTest)("Antigravity provider snapshots", (it) => {
     }),
   );
 
+  it.effect("shows a quota refusal as a spent model limit until its reset or a sign-out", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeHarness();
+      yield* harness.initialize;
+      yield* harness.provider.onSessionStarted(started, "/workspace");
+      const resetsAt = "1970-01-01T05:00:00.000Z";
+      const nextLimits = yield* harness.nextPublish(
+        (snapshot) => snapshot.usageLimits !== undefined,
+      );
+      yield* harness.provider.reportQuotaExhausted({ model: "gemini-pro-agent", resetsAt });
+      const published = yield* nextLimits;
+      expect(published?.auth.label).toBe("Google account");
+      expect(published?.usageLimits?.windows).toEqual([
+        {
+          id: "quota:gemini-pro-agent",
+          kind: "other",
+          label: "Gemini 3.1 Pro (High)",
+          modelIds: ["gemini-pro-agent"],
+          usedPercent: 100,
+          resetsAt,
+        },
+      ]);
+      // A health check before the reset keeps the limit and the sign-in label.
+      const checked = yield* harness.provider.snapshot.refresh;
+      expect(checked.usageLimits?.windows.map((window) => window.id)).toEqual([
+        "quota:gemini-pro-agent",
+      ]);
+      expect(checked.auth.label).toBe("Google account");
+
+      yield* TestClock.adjust("6 hours");
+      expect((yield* harness.provider.snapshot.refresh).usageLimits).toBeUndefined();
+
+      yield* harness.provider.reportQuotaExhausted({
+        model: "gemini-pro-agent",
+        resetsAt: "1970-01-01T12:00:00.000Z",
+      });
+      expect((yield* harness.provider.snapshot.getSnapshot).usageLimits).toBeDefined();
+      yield* harness.provider.onSignedOut;
+      expect((yield* harness.provider.snapshot.getSnapshot).usageLimits).toBeUndefined();
+      yield* harness.provider.reportQuotaExhausted({
+        model: "gemini-pro-agent",
+        resetsAt: "1970-01-01T12:00:00.000Z",
+      });
+      expect((yield* harness.provider.snapshot.getSnapshot).usageLimits).toBeUndefined();
+    }),
+  );
+
   it.effect("replaces live model choices and accepts an empty catalog", () =>
     Effect.gen(function* () {
       const harness = yield* makeHarness();
