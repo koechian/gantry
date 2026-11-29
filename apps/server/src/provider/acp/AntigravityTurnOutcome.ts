@@ -53,6 +53,8 @@ const decodeVerificationErrorInfo = Schema.decodeUnknownOption(
 );
 // Details arrive as a Go map (`reason:QUOTA_EXHAUSTED`) or as the HTTP JSON body (`"reason": "QUOTA_EXHAUSTED"`).
 const QUOTA_EXHAUSTED = /\breason"?\s*:\s*"?QUOTA_EXHAUSTED\b/;
+export const ANTIGRAVITY_QUOTA_EXHAUSTED_MESSAGE =
+  "You have reached your Antigravity quota for this period.";
 // Claude rejects a saved thinking block without a valid signature. It sits in the native
 // history, so every later prompt to that session fails the same way.
 const INVALID_THINKING_SIGNATURE =
@@ -233,7 +235,7 @@ function turnFailure(
     return reusable(
       makeProviderFailure({
         class: "usage_limit",
-        message: "You have reached your Antigravity quota for this period.",
+        message: ANTIGRAVITY_QUOTA_EXHAUSTED_MESSAGE,
         code: apiError?.[3] ?? "QUOTA_EXHAUSTED",
         retryable: true,
         resetAt: resetAtFrom(text, now) ?? null,
