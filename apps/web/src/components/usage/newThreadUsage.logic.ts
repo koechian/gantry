@@ -1,7 +1,13 @@
 import {
+  isProviderAvailable,
+  type ProviderDriverKind,
+  type UsageProviderKind,
+} from "@t3tools/contracts";
+import {
   displayLimitWindows,
   type LimitPool,
   type LimitPoolWindow,
+  type LimitPresentations,
 } from "@t3tools/shared/usageLimits";
 import type { DailyTotals } from "@t3tools/shared/usageMerge";
 
@@ -109,13 +115,69 @@ export function buildActivityGrid(
   };
 }
 
-/** The window closest to running out decides when the pool stops. */
-export function tightestLimitWindow(pool: LimitPool): LimitPoolWindow | undefined {
-  return displayLimitWindows(pool).reduce<LimitPoolWindow | undefined>(
-    (tightest, window) =>
-      tightest === undefined || window.remainingPercent < tightest.remainingPercent
-        ? window
-        : tightest,
-    undefined,
+/** A window past its reset no longer describes the account until the next reading replaces it. */
+function hasElapsed(window: LimitPoolWindow, now: number): boolean {
+  return (
+    window.members.length > 0 &&
+    window.members.every((member) => Date.parse(member.window.resetsAt ?? "") <= now)
   );
+}
+
+/** The window closest to running out decides when the pool stops. */
+export function tightestLimitWindow(pool: LimitPool, now: number): LimitPoolWindow | undefined {
+  return displayLimitWindows(pool)
+    .filter((window) => !hasElapsed(window, now))
+    .reduce<LimitPoolWindow | undefined>(
+      (tightest, window) =>
+        tightest === undefined || window.remainingPercent < tightest.remainingPercent
+          ? window
+          : tightest,
+      undefined,
+    );
+}
+
+interface ProviderActivity {
+  readonly totalTokens: number;
+  /** One per day: 0 when idle, then 1 to 4 by quartile of active days. */
+  readonly levels: readonly number[];
+}
+
+export function providerActivity(
+  days: readonly string[],
+  daily: readonly DailyTotals[],
+  provider: UsageProviderKind,
+): ProviderActivity {
+  const tokensByDay = new Map(
+    daily.map((entry) => [entry.day, entry.byProvider.get(provider)?.totalTokens ?? 0]),
+  );
+  const values = days.map((day) => tokensByDay.get(day) ?? 0);
+  const thresholds = levelThresholds(values);
+  return {
+    totalTokens: values.reduce((sum, value) => sum + value, 0),
+    levels: values.map((value) => levelOf(value, thresholds)),
+  };
+}
+
+function hasUsableProvider(presentations: LimitPresentations, driver: ProviderDriverKind): boolean {
+  return [...presentations.values()].some((presentation) =>
+    (presentation.serverConfig?.providers ?? []).some(
+      (provider) =>
+        provider.driver === driver &&
+        provider.enabled &&
+        provider.installed &&
+        isProviderAvailable(provider),
+    ),
+  );
+}
+
+/** An agent that reports no limits gets an activity card until a refusal gives it a limit pool. */
+export function showsActivityCard(input: {
+  readonly pools: readonly LimitPool[];
+  readonly presentations: LimitPresentations;
+  readonly driver: ProviderDriverKind;
+  /** The usage summary holds some of this agent's history. */
+  readonly recorded: boolean;
+}): boolean {
+  if (input.pools.some((pool) => pool.driver === input.driver)) return false;
+  return input.recorded || hasUsableProvider(input.presentations, input.driver);
 }

@@ -1,7 +1,24 @@
+import {
+  EnvironmentId,
+  ProviderDriverKind,
+  ProviderInstanceId,
+  type ServerProvider,
+  type ServerProviderUsageWindow,
+} from "@t3tools/contracts";
+import {
+  collectLimitAccounts,
+  collectLimitPools,
+  type LimitPresentations,
+} from "@t3tools/shared/usageLimits";
 import type { DailyTotals } from "@t3tools/shared/usageMerge";
 import { describe, expect, it } from "vite-plus/test";
 
-import { buildActivityGrid } from "./newThreadUsage.logic";
+import {
+  buildActivityGrid,
+  providerActivity,
+  showsActivityCard,
+  tightestLimitWindow,
+} from "./newThreadUsage.logic";
 
 function daysFrom(start: string, count: number): string[] {
   const first = Date.parse(`${start}T00:00:00Z`);
@@ -57,5 +74,127 @@ describe("buildActivityGrid", () => {
     const grid = buildActivityGrid(daysFrom("2026-08-30", 49), []);
 
     expect(grid.monthLabels.map((label) => label.day.slice(0, 7))).toEqual(["2026-09", "2026-10"]);
+  });
+});
+
+const antigravity = ProviderDriverKind.make("antigravity");
+const now = Date.parse("2026-11-29T10:00:00.000Z");
+
+function presentationsWith(providers: ReadonlyArray<Partial<ServerProvider>>): LimitPresentations {
+  return new Map([
+    [
+      EnvironmentId.make("environment-1"),
+      {
+        entry: { target: { label: "This Mac" } },
+        serverConfig: {
+          providers: providers.map(
+            (provider) =>
+              ({
+                instanceId: ProviderInstanceId.make("antigravity"),
+                driver: antigravity,
+                enabled: true,
+                installed: true,
+                status: "ready",
+                auth: { status: "authenticated", label: "Google account" },
+                ...provider,
+              }) as ServerProvider,
+          ),
+        },
+      },
+    ],
+  ]);
+}
+
+function quotaWindow(resetsAt: string): ServerProviderUsageWindow {
+  return {
+    id: "quota:gemini-pro-agent",
+    kind: "other",
+    label: "Gemini 3.1 Pro (High)",
+    modelIds: ["gemini-pro-agent"],
+    usedPercent: 100,
+    resetsAt,
+  };
+}
+
+function poolsOf(presentations: LimitPresentations) {
+  return collectLimitPools(collectLimitAccounts(presentations), now);
+}
+
+describe("tightestLimitWindow", () => {
+  it("shows a spent window until its reset, then nothing until a new reading", () => {
+    const [pool] = poolsOf(
+      presentationsWith([
+        {
+          usageLimits: {
+            checkedAt: "2026-11-29T09:00:00.000Z",
+            windows: [quotaWindow("2026-11-29T15:00:00.000Z")],
+          },
+        },
+      ]),
+    );
+    expect(tightestLimitWindow(pool!, now)).toMatchObject({
+      label: "Gemini 3.1 Pro (High)",
+      remainingPercent: 0,
+    });
+    expect(tightestLimitWindow(pool!, Date.parse("2026-11-29T15:00:00.000Z"))).toBeUndefined();
+  });
+});
+
+describe("providerActivity", () => {
+  it("sums one provider's tokens and ranks its days", () => {
+    const daily: DailyTotals[] = [
+      {
+        day: "2026-11-27",
+        costUsd: 0,
+        totalTokens: 500,
+        byProvider: new Map([
+          ["antigravity", { costUsd: 0, totalTokens: 100 }],
+          ["claude", { costUsd: 0, totalTokens: 400 }],
+        ]),
+      },
+      {
+        day: "2026-11-29",
+        costUsd: 0,
+        totalTokens: 900,
+        byProvider: new Map([["antigravity", { costUsd: 0, totalTokens: 900 }]]),
+      },
+    ];
+    expect(
+      providerActivity(["2026-11-27", "2026-11-28", "2026-11-29"], daily, "antigravity"),
+    ).toEqual({ totalTokens: 1_000, levels: [1, 0, 3] });
+  });
+});
+
+describe("showsActivityCard", () => {
+  const card = (presentations: LimitPresentations, recorded = false) =>
+    showsActivityCard({
+      pools: poolsOf(presentations),
+      presentations,
+      driver: antigravity,
+      recorded,
+    });
+
+  it("shows for a usable agent, or one with recorded history", () => {
+    expect(card(presentationsWith([{}]))).toBe(true);
+    expect(card(presentationsWith([{ enabled: false }]))).toBe(false);
+    expect(card(presentationsWith([{ installed: false }]))).toBe(false);
+    expect(card(presentationsWith([{ availability: "unavailable" }]))).toBe(false);
+    expect(card(presentationsWith([{ enabled: false }]), true)).toBe(true);
+  });
+
+  it("gives way to the limit card while a quota refusal is in effect", () => {
+    expect(
+      card(
+        presentationsWith([
+          {
+            usageLimits: {
+              checkedAt: "2026-11-29T09:00:00.000Z",
+              windows: [quotaWindow("2026-11-29T15:00:00.000Z")],
+            },
+          },
+        ]),
+        true,
+      ),
+    ).toBe(false);
   });
 });

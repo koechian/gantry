@@ -1,11 +1,13 @@
 import { T, msg, useGT, useMessages } from "gt-react";
 import { useAtomValue } from "@effect/atom-react";
+import type { ProviderDriverKind, UsageProviderKind } from "@t3tools/contracts";
 import {
   collectLimitAccounts,
   collectLimitPools,
   type LimitPool,
+  type LimitPresentations,
 } from "@t3tools/shared/usageLimits";
-import type { DailyTotals } from "@t3tools/shared/usageMerge";
+import type { DailyTotals, MergedUsage } from "@t3tools/shared/usageMerge";
 import { enumerateDays, formatTokens, formatUsd, makeWindow } from "@t3tools/shared/usageFormat";
 import { Link } from "@tanstack/react-router";
 import { ArrowUpRightIcon } from "lucide-react";
@@ -19,17 +21,27 @@ import { ProviderInstanceIcon } from "../chat/ProviderInstanceIcon";
 import { providerClients } from "../settings/providerDriverMeta";
 import {
   DitheredAreaChart,
+  DitheredDayStrip,
   DitheredHeatmap,
   DitheredMeter,
   HEATMAP_DAY_PITCH,
 } from "./DitheredUsageVisuals";
 import { PaceIcon, barColor } from "./UsageLimits";
-import { PROVIDER_ORDER, providersWithUsage } from "./usageProviders";
-import { buildActivityGrid, tightestLimitWindow, type ActivityGrid } from "./newThreadUsage.logic";
+import { PROVIDER_ORDER, PROVIDER_PRESENTATION, providersWithUsage } from "./usageProviders";
+import {
+  buildActivityGrid,
+  providerActivity,
+  showsActivityCard,
+  tightestLimitWindow,
+  type ActivityGrid,
+} from "./newThreadUsage.logic";
 
 // The Usage page offers the same 90-day window, so both share one cached summary.
 const ACTIVITY_DAYS = 90;
 const TREND_DAYS = 30;
+const PROVIDER_ACTIVITY_DAYS = 7;
+// Antigravity reports its quota only by refusing a turn, so until then its card shows activity.
+const ACTIVITY_ONLY_PROVIDER: UsageProviderKind = "antigravity";
 const WEEKDAY_LABELS = [
   { key: "sun", label: "" },
   { key: "mon", label: msg("Mon") },
@@ -63,28 +75,29 @@ function OverviewCard({
   );
 }
 
+function ProviderCardTitle({ driver }: { readonly driver: ProviderDriverKind }) {
+  const label = providerClients.get(driver)?.label ?? String(driver);
+  return (
+    <>
+      <ProviderInstanceIcon
+        driverKind={driver}
+        displayName={label}
+        className="size-4"
+        iconClassName="size-3.5 text-foreground/80"
+      />
+      <span className="truncate">{label}</span>
+    </>
+  );
+}
+
 function LimitPoolCard({ pool, now }: { readonly pool: LimitPool; readonly now: number }) {
   const gt = useGT();
   const timestampFormat = usePrimarySettings((settings) => settings.timestampFormat);
-  const window = tightestLimitWindow(pool);
+  const window = tightestLimitWindow(pool, now);
   if (!window) return null;
-  const label = providerClients.get(pool.driver)?.label ?? String(pool.driver);
   const nextRefill = window.resets.find((reset) => reset.restoresPercent > 0);
   return (
-    <OverviewCard
-      title={
-        <>
-          <ProviderInstanceIcon
-            driverKind={pool.driver}
-            displayName={label}
-            className="size-4"
-            iconClassName="size-3.5 text-foreground/80"
-          />
-          <span className="truncate">{label}</span>
-        </>
-      }
-      aside={window.label}
-    >
+    <OverviewCard title={<ProviderCardTitle driver={pool.driver} />} aside={window.label}>
       <p className="flex items-baseline gap-1.5">
         <span className="text-xl font-semibold text-foreground tabular-nums">
           {window.remainingPercent}%
@@ -109,6 +122,54 @@ function LimitPoolCard({ pool, now }: { readonly pool: LimitPool; readonly now: 
               now,
             )}`
           : gt`No refill scheduled`}
+      </p>
+    </OverviewCard>
+  );
+}
+
+interface ActivitySummary {
+  readonly days: readonly string[];
+  readonly daily: readonly DailyTotals[];
+  /** False when the usage summary holds none of this agent's history. */
+  readonly recorded: boolean;
+}
+
+function ProviderActivityCard({
+  provider,
+  days,
+  daily,
+  recorded,
+}: ActivitySummary & { readonly provider: UsageProviderKind }) {
+  const gt = useGT();
+  const { driverKind } = PROVIDER_PRESENTATION[provider];
+  const activity = providerActivity(days, daily, provider);
+  return (
+    <OverviewCard
+      title={<ProviderCardTitle driver={driverKind} />}
+      aside={gt`${{ days: days.length }} days`}
+    >
+      {/* Fixed to the big figure's line height so both states keep the limit cards' height. */}
+      <p className="flex h-7 items-baseline gap-1.5">
+        {recorded ? (
+          <>
+            <span className="text-xl font-semibold text-foreground tabular-nums">
+              {formatTokens(activity.totalTokens)}
+            </span>
+            <span className="text-xs text-muted-foreground">{gt`tokens`}</span>
+          </>
+        ) : (
+          <span className="self-center truncate text-sm text-muted-foreground">
+            {gt`No activity recorded`}
+          </span>
+        )}
+      </p>
+      <DitheredDayStrip
+        levels={activity.levels}
+        color={barColor(driverKind)}
+        label={gt`${{ tokens: formatTokens(activity.totalTokens) }} tokens in the last ${{ days: days.length }} days`}
+      />
+      <p className="truncate text-xs text-muted-foreground">
+        {gt`Quota shows once a limit is reached`}
       </p>
     </OverviewCard>
   );
@@ -152,36 +213,81 @@ function sumCost(days: readonly string[], daily: readonly DailyTotals[]): number
   return daily.reduce((sum, entry) => (included.has(entry.day) ? sum + entry.costUsd : sum), 0);
 }
 
+function LimitCardGrid({
+  pools,
+  now,
+  activity,
+}: {
+  readonly pools: readonly LimitPool[];
+  readonly now: number;
+  readonly activity: ActivitySummary | null;
+}) {
+  if (pools.length === 0 && activity === null) return null;
+  return (
+    <div className="grid grid-cols-2 gap-2">
+      {pools.map((pool) => (
+        <LimitPoolCard key={pool.driver} pool={pool} now={now} />
+      ))}
+      {activity ? <ProviderActivityCard provider={ACTIVITY_ONLY_PROVIDER} {...activity} /> : null}
+    </div>
+  );
+}
+
 /** Limits, recent usage and activity under the empty composer. */
 export function NewThreadUsageOverview() {
-  const gt = useGT();
   const [now] = useState(() => Date.now());
   // useUsage compares the window by identity, so it must stay stable across renders.
   const [usageWindow] = useState(() => makeWindow(ACTIVITY_DAYS));
   const presentations = useAtomValue(environmentPresentations.presentationsWithProvidersAtom);
-  const pools = collectLimitPools(collectLimitAccounts(presentations), now).filter(
-    (pool) => tightestLimitWindow(pool) !== undefined,
-  );
   const { shown, selectedEnvironments } = useUsage(usageWindow);
-  const canReadUsage = selectedEnvironments.some((environment) => environment.canReadDiagnostics);
-  const merged = shown?.merged;
-  const days = enumerateDays(usageWindow.sinceDay, usageWindow.untilDay);
+  return (
+    <NewThreadUsagePanel
+      presentations={presentations}
+      now={now}
+      days={enumerateDays(usageWindow.sinceDay, usageWindow.untilDay)}
+      merged={shown?.merged}
+      canReadUsage={selectedEnvironments.some((environment) => environment.canReadDiagnostics)}
+    />
+  );
+}
+
+export function NewThreadUsagePanel({
+  presentations,
+  now,
+  days,
+  merged,
+  canReadUsage,
+}: {
+  readonly presentations: LimitPresentations;
+  readonly now: number;
+  /** The usage window's days, oldest first. */
+  readonly days: readonly string[];
+  readonly merged: Pick<MergedUsage, "providers" | "daily" | "totalTokens"> | undefined;
+  readonly canReadUsage: boolean;
+}) {
+  const gt = useGT();
+  const pools = collectLimitPools(collectLimitAccounts(presentations), now).filter(
+    (pool) => tightestLimitWindow(pool, now) !== undefined,
+  );
   const trendDays = days.slice(-TREND_DAYS);
   const providersWithData = new Set(merged ? providersWithUsage(merged.providers) : []);
   const providers = PROVIDER_ORDER.filter((provider) => providersWithData.has(provider));
   const showUsage = canReadUsage && merged !== undefined && merged.totalTokens > 0;
+  const recorded = providersWithData.has(ACTIVITY_ONLY_PROVIDER);
+  const activity = showsActivityCard({
+    pools,
+    presentations,
+    driver: PROVIDER_PRESENTATION[ACTIVITY_ONLY_PROVIDER].driverKind,
+    recorded,
+  })
+    ? { days: days.slice(-PROVIDER_ACTIVITY_DAYS), daily: merged?.daily ?? [], recorded }
+    : null;
 
-  if (pools.length === 0 && !showUsage) return null;
+  if (pools.length === 0 && !showUsage && activity === null) return null;
 
   return (
     <div className="flex flex-col gap-2">
-      {pools.length > 0 ? (
-        <div className="grid grid-cols-2 gap-2">
-          {pools.map((pool) => (
-            <LimitPoolCard key={pool.driver} pool={pool} now={now} />
-          ))}
-        </div>
-      ) : null}
+      <LimitCardGrid pools={pools} now={now} activity={activity} />
       {showUsage ? (
         <div className="grid grid-cols-2 gap-2">
           <OverviewCard
