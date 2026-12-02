@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>dev.koechian.gantry</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <name>Gantry</name>
+  <summary>Desktop GUI for coding agents (unofficial fork)</summary>
+  <developer id="dev.koechian">
+    <name>Ian Koech</name>
+  </developer>
+  <description>
+    <p>
+      Gantry is an unofficial personal fork based on the MIT-licensed T3 Code source code
+      (not affiliated with or endorsed by T3 Tools, Inc.). Work with your existing agent
+      subscriptions, review code changes, and run commands in your projects.
+    </p>
+    <p>
+      Connect from desktop, web, or mobile to continue working remotely.
+    </p>
+  </description>
+  <launchable type="desktop-id">gantry.desktop</launchable>
+  <icon type="stock">gantry</icon>
+  <provides>
+    <binary>t3code</binary>
+  </provides>
+  <categories>
+    <category>Development</category>
+  </categories>
+  <url type="homepage">https://github.com/koechian/gantry</url>
+  <url type="bugtracker">https://github.com/koechian/gantry/issues</url>
+  <url type="vcs-browser">https://github.com/koechian/gantry</url>
+</component>

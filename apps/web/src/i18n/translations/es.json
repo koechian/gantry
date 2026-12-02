@@ -19154,9 +19154,7 @@
   ],
   "f21837892a7c1322": "Consulta tus agentes, importa proyectos y configura tu teléfono.",
   "4caaafb5bd6e5556": "Legal",
-  "3f03f3e80b3c8c28": "Cómo tratamos tus datos, incluidos los datos de uso del producto seudonimizados que recopila T3 Code.",
   "839480a750be0623": ["Cómo tratamos tus datos. ", ["telemetryOff"]],
-  "54519fa37a8ba2b2": "Avisos de las dependencias, recursos y herramientas opcionales que usa T3 Code.",
   "e39a57514be028e9": "Revisar",
   "7c0512387c3a42ea": "Estable",
   "3476687eaa175b32": "Nightly",
@@ -21274,7 +21272,6 @@
   "5d79960ab601b701": "Elegir atajo",
   "2fbd421139ce3c29": "Atrás",
   "c4828c33d09ed09c": "Adelante",
-  "18600b36873c0a35": "Inicio de T3 Code",
   "aba2fe3ecdb4e1ed": [
     [
       "count",
@@ -23096,5 +23093,11 @@
   "d26940b4c84bc412": "No se pudo emparejar directamente",
   "cf60d69dc03bf548": "Esta ruta se modificó o se eliminó durante el emparejamiento.",
   "7fb949a3145125c8": "Emparejando…",
-  "6599f76e35e57f7e": [["count"], " servidores MCP necesitan iniciar sesión: ", ["servers"]]
+  "6599f76e35e57f7e": [["count"], " servidores MCP necesitan iniciar sesión: ", ["servers"]],
+  "cb0d652b9dbe7e33": "Unofficial fork",
+  "c4ff073d61d57ec8": "Gantry is an unofficial personal fork based on the MIT-licensed T3 Code source code. It is not affiliated with, endorsed by, or maintained by T3 Tools, Inc.",
+  "987a6ad8d92a04c3": "How we handle your data, including the pseudonymous product usage data Gantry collects.",
+  "c1be422719c0ba57": "Notices for dependencies, assets, and optional tools used by Gantry.",
+  "0f988a284a91f301": "Upstream source",
+  "a70c3fadb51c83be": "Gantry home"
 }
