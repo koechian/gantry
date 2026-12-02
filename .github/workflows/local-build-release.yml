@@ -25,7 +25,7 @@ env:
 
 jobs:
   release:
-    if: github.repository == 'koechian/t3code'
+    if: github.repository == 'koechian/gantry'
     # macOS 26 ships Xcode 26, which the Apple Speech helper needs.
     runs-on: macos-26
     timeout-minutes: 90
@@ -114,7 +114,7 @@ jobs:
         if: steps.released.outputs.skip != 'true'
         run: |
           set -euo pipefail
-          archive="release/T3-Code-$BUILD_VERSION-arm64.zip"
+          archive="release/Gantry-$BUILD_VERSION-arm64.zip"
           [ -f "$archive" ] || { echo "expected archive $archive was not built" >&2; exit 1; }
           staging="$(mktemp -d)"
           ditto -x -k "$archive" "$staging"
@@ -145,9 +145,9 @@ jobs:
           set -euo pipefail
           git fetch --quiet --depth=1 https://github.com/pingdotgg/t3code.git main
           gh release create "v$BUILD_VERSION" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --latest \
-            --title "Local build $BUILD_VERSION" \
-            --notes "local-build ${GITHUB_SHA::10} on upstream $(git rev-parse --short=10 FETCH_HEAD)." \
-            "release/T3-Code-$BUILD_VERSION-arm64.zip" release/latest-mac.yml
+            --title "Gantry $BUILD_VERSION (Unofficial Fork)" \
+            --notes "Unofficial fork based on T3 Code source code (not affiliated with or endorsed by T3 Tools, Inc.). local-build ${GITHUB_SHA::10} on upstream $(git rev-parse --short=10 FETCH_HEAD)." \
+            "release/Gantry-$BUILD_VERSION-arm64.zip" release/latest-mac.yml
           gh release list --repo "$GITHUB_REPOSITORY" --limit 100 --json tagName,createdAt \
             --jq 'map(select(.tagName | test("-local\\."))) | sort_by(.createdAt) | reverse | .['"$RELEASES_KEPT"':][].tagName' |
             while read -r tag; do
