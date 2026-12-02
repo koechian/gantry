@@ -17824,9 +17824,7 @@
   "515276a96c03e6f4": ["此环境由 ", ["organization"], " 管理，部分设置和功能遵循其策略。"],
   "f21837892a7c1322": "查看你的智能体、导入项目并设置手机。",
   "4caaafb5bd6e5556": "法律信息",
-  "3f03f3e80b3c8c28": "我们如何处理你的数据，包括 T3 Code 收集的假名化产品使用数据。",
   "839480a750be0623": ["我们如何处理你的数据。", ["telemetryOff"]],
-  "54519fa37a8ba2b2": "T3 Code 使用的依赖项、素材和可选工具的声明。",
   "e39a57514be028e9": "查看",
   "7c0512387c3a42ea": "稳定版",
   "3476687eaa175b32": "Nightly 版",
@@ -19860,7 +19858,6 @@
   "5d79960ab601b701": "选择快捷键",
   "2fbd421139ce3c29": "后退",
   "c4828c33d09ed09c": "前进",
-  "18600b36873c0a35": "T3 Code 首页",
   "aba2fe3ecdb4e1ed": [
     [
       "count",
@@ -21492,5 +21489,11 @@
   "466fedece1f482ae": "模型",
   "b04d07a7e53f477b": "用于转写你的听写内容的 OpenRouter 模型。",
   "e7099a2abf7a2773": "tts 文字转语音 朗读 语音 播放 Grok OpenRouter ElevenLabs",
-  "6599f76e35e57f7e": [["count"], " 个 MCP 服务器需要登录：", ["servers"]]
+  "6599f76e35e57f7e": [["count"], " 个 MCP 服务器需要登录：", ["servers"]],
+  "cb0d652b9dbe7e33": "Unofficial fork",
+  "c4ff073d61d57ec8": "Gantry is an unofficial personal fork based on the MIT-licensed T3 Code source code. It is not affiliated with, endorsed by, or maintained by T3 Tools, Inc.",
+  "987a6ad8d92a04c3": "How we handle your data, including the pseudonymous product usage data Gantry collects.",
+  "c1be422719c0ba57": "Notices for dependencies, assets, and optional tools used by Gantry.",
+  "0f988a284a91f301": "Upstream source",
+  "a70c3fadb51c83be": "Gantry home"
 }
