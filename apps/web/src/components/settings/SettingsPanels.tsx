@@ -2582,10 +2582,29 @@ export function AboutSettingsPanel() {
 
       <SettingsSection id="legal" title={gt`Legal`}>
         <SettingsRow
+          title={gt`Unofficial fork`}
+          description={gt`Gantry is an unofficial personal fork based on the MIT-licensed T3 Code source code. It is not affiliated with, endorsed by, or maintained by T3 Tools, Inc.`}
+          control={
+            <Button
+              render={
+                <a
+                  href="https://github.com/pingdotgg/t3code"
+                  target="_blank"
+                  rel="noreferrer noopener"
+                />
+              }
+              size="sm"
+              variant="outline"
+            >
+              <T>Upstream source</T>
+            </Button>
+          }
+        />
+        <SettingsRow
           {...setting("privacy-policy")}
           description={
             telemetryOff === undefined
-              ? gt`How we handle your data, including the pseudonymous product usage data T3 Code collects.`
+              ? gt`How we handle your data, including the pseudonymous product usage data Gantry collects.`
               : gt`How we handle your data. ${{ telemetryOff }}`
           }
           control={
@@ -2600,7 +2619,7 @@ export function AboutSettingsPanel() {
         />
         <SettingsRow
           {...setting("open-source-licenses")}
-          description={gt`Notices for dependencies, assets, and optional tools used by T3 Code.`}
+          description={gt`Notices for dependencies, assets, and optional tools used by Gantry.`}
           control={
             <Button
               render={<Link to="/settings/open-source-licenses" />}

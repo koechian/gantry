@@ -20582,9 +20582,7 @@
   ],
   "f21837892a7c1322": "Zobacz swoje agenty, zaimportuj projekty i skonfiguruj telefon.",
   "4caaafb5bd6e5556": "Informacje prawne",
-  "3f03f3e80b3c8c28": "Jak postępujemy z Twoimi danymi, w tym z pseudonimowymi danymi o użytkowaniu produktu, które zbiera T3 Code.",
   "839480a750be0623": ["Jak przetwarzamy Twoje dane. ", ["telemetryOff"]],
-  "54519fa37a8ba2b2": "Uwagi o zależnościach, zasobach i opcjonalnych narzędziach używanych przez T3 Code.",
   "e39a57514be028e9": "Przegląd",
   "7c0512387c3a42ea": "Stable",
   "3476687eaa175b32": "Nightly",
@@ -22781,7 +22779,6 @@
   "5d79960ab601b701": "Wybierz skrót",
   "2fbd421139ce3c29": "Wstecz",
   "c4828c33d09ed09c": "Do przodu",
-  "18600b36873c0a35": "Strona główna T3 Code",
   "aba2fe3ecdb4e1ed": [
     [
       "count",
@@ -24692,5 +24689,11 @@
   "466fedece1f482ae": "Model",
   "b04d07a7e53f477b": "Model OpenRouter, który transkrybuje Twoje dyktowanie.",
   "e7099a2abf7a2773": "tts text to speech synteza mowy czytanie na głos czytaj mów głos odtwarzanie Grok OpenRouter ElevenLabs",
-  "6599f76e35e57f7e": ["Serwery MCP wymagające logowania (", ["count"], "): ", ["servers"]]
+  "6599f76e35e57f7e": ["Serwery MCP wymagające logowania (", ["count"], "): ", ["servers"]],
+  "cb0d652b9dbe7e33": "Unofficial fork",
+  "c4ff073d61d57ec8": "Gantry is an unofficial personal fork based on the MIT-licensed T3 Code source code. It is not affiliated with, endorsed by, or maintained by T3 Tools, Inc.",
+  "987a6ad8d92a04c3": "How we handle your data, including the pseudonymous product usage data Gantry collects.",
+  "c1be422719c0ba57": "Notices for dependencies, assets, and optional tools used by Gantry.",
+  "0f988a284a91f301": "Upstream source",
+  "a70c3fadb51c83be": "Gantry home"
 }
