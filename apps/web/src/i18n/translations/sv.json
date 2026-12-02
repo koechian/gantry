@@ -18994,9 +18994,7 @@
   ],
   "f21837892a7c1322": "Se dina agenter, importera projekt och konfigurera din telefon.",
   "4caaafb5bd6e5556": "Juridiskt",
-  "3f03f3e80b3c8c28": "Hur vi hanterar dina data, inklusive de pseudonyma produktanvändningsdata som T3 Code samlar in.",
   "839480a750be0623": ["Hur vi hanterar dina data. ", ["telemetryOff"]],
-  "54519fa37a8ba2b2": "Meddelanden för beroenden, resurser och valfria verktyg som T3 Code använder.",
   "e39a57514be028e9": "Granska",
   "7c0512387c3a42ea": "Stable",
   "3476687eaa175b32": "Nightly",
@@ -21120,7 +21118,6 @@
   "5d79960ab601b701": "Välj kortkommando",
   "2fbd421139ce3c29": "Gå tillbaka",
   "c4828c33d09ed09c": "Gå framåt",
-  "18600b36873c0a35": "T3 Code start",
   "aba2fe3ecdb4e1ed": [
     [
       "count",
@@ -22627,5 +22624,11 @@
   "6d7f7e9d1c304fbf": "Granskningsguiden misslyckades",
   "3c0251c48f1b09b1": "Öppna guiden",
   "f105ebba00bd4f07": "Kunde inte starta en granskningsguide",
-  "6599f76e35e57f7e": [["count"], " MCP-servrar behöver en inloggning: ", ["servers"]]
+  "6599f76e35e57f7e": [["count"], " MCP-servrar behöver en inloggning: ", ["servers"]],
+  "cb0d652b9dbe7e33": "Unofficial fork",
+  "c4ff073d61d57ec8": "Gantry is an unofficial personal fork based on the MIT-licensed T3 Code source code. It is not affiliated with, endorsed by, or maintained by T3 Tools, Inc.",
+  "987a6ad8d92a04c3": "How we handle your data, including the pseudonymous product usage data Gantry collects.",
+  "c1be422719c0ba57": "Notices for dependencies, assets, and optional tools used by Gantry.",
+  "0f988a284a91f301": "Upstream source",
+  "a70c3fadb51c83be": "Gantry home"
 }
