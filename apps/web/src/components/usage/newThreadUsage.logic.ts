@@ -116,7 +116,7 @@ export function buildActivityGrid(
 }
 
 /** A window past its reset no longer describes the account until the next reading replaces it. */
-function hasElapsed(window: LimitPoolWindow, now: number): boolean {
+export function hasElapsed(window: LimitPoolWindow, now: number): boolean {
   return (
     window.members.length > 0 &&
     window.members.every((member) => Date.parse(member.window.resetsAt ?? "") <= now)
