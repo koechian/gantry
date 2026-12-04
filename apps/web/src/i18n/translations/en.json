@@ -22485,5 +22485,7 @@
   "987a6ad8d92a04c3": "How we handle your data, including the pseudonymous product usage data Gantry collects.",
   "c1be422719c0ba57": "Notices for dependencies, assets, and optional tools used by Gantry.",
   "0f988a284a91f301": "Upstream source",
-  "a70c3fadb51c83be": "Gantry home"
+  "a70c3fadb51c83be": "Gantry home",
+  "c7c6d2ed73d2b58c": [["label"], ": ", ["remaining"], "% left · resets ", ["time"]],
+  "d3d185d465f34277": [["provider"], " · ", ["count"], " accounts"]
 }
