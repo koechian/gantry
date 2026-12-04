@@ -22778,5 +22778,7 @@
   ],
   "4ffc7bec32e0b867": ["Itens de navegação: ", ["enabled"], " de ", ["total"], " ativados"],
   "6599f76e35e57f7e": [["count"], " servidores MCP precisam de login: ", ["servers"]],
-  "a70c3fadb51c83be": "Gantry home"
+  "a70c3fadb51c83be": "Gantry home",
+  "c7c6d2ed73d2b58c": [["label"], ": ", ["remaining"], "% left · resets ", ["time"]],
+  "d3d185d465f34277": [["provider"], " · ", ["count"], " accounts"]
 }
