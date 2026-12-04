@@ -22048,5 +22048,7 @@
     " 件あります: ",
     ["servers"]
   ],
-  "a70c3fadb51c83be": "Gantry home"
+  "a70c3fadb51c83be": "Gantry home",
+  "c7c6d2ed73d2b58c": [["label"], ": ", ["remaining"], "% left · resets ", ["time"]],
+  "d3d185d465f34277": [["provider"], " · ", ["count"], " accounts"]
 }
