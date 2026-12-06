@@ -93,4 +93,45 @@ describe("createVcsStatusRevalidationAtomFamily", () => {
     unmount();
     registry.dispose();
   });
+
+  it("throttles repeated wake signals within minWakeIntervalMs", () => {
+    vi.useFakeTimers();
+    try {
+      const wakes = new Set<() => void>();
+      const run = vi.fn(() => Effect.succeed(null));
+      const family = createVcsStatusRevalidationAtomFamily({
+        refreshStatus: { label: "refresh-status", run },
+        subscribeWake: (wake: () => void) => {
+          wakes.add(wake);
+          return () => wakes.delete(wake);
+        },
+        wakeDebounceMs: 250,
+        minWakeIntervalMs: 30_000,
+      });
+      const registry = AtomRegistry.make();
+      const wake = () => {
+        for (const listener of wakes) listener();
+      };
+      const unmount = registry.mount(family({ environmentId, cwd: "/repo" }));
+
+      wake();
+      vi.advanceTimersByTime(250);
+      expect(run).toHaveBeenCalledTimes(1);
+
+      // A second wake 5s later is skipped by minWakeIntervalMs.
+      vi.advanceTimersByTime(5_000);
+      wake();
+      vi.advanceTimersByTime(250);
+      expect(run).toHaveBeenCalledTimes(1);
+
+      // Once 30s have elapsed since the first refresh, wake refreshes again.
+      vi.advanceTimersByTime(25_000);
+      wake();
+      vi.advanceTimersByTime(250);
+      expect(run).toHaveBeenCalledTimes(2);
+      unmount();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

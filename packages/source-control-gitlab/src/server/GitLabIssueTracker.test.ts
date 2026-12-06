@@ -317,4 +317,34 @@ describe("GitLabIssueTracker", () => {
       ]);
     }),
   );
+  it.effect("reads issue link metadata in a single request instead of full issue detail", () =>
+    Effect.gen(function* () {
+      const paths: string[] = [];
+      const api = yield* tracker((args) => {
+        paths.push(args[1]!);
+        return encode([
+          {
+            iid: 42,
+            title: "Rate limit bug",
+            web_url: "https://gitlab.com/acme/web/-/issues/42",
+            state: "opened",
+            created_at: "2026-07-01T00:00:00Z",
+            updated_at: "2026-07-02T00:00:00Z",
+          },
+        ]);
+      });
+      const link = yield* api.getIssueLink!({
+        cwd: "/w",
+        host: "gitlab.com",
+        scope: "acme/web",
+        key: "42",
+      });
+      expect(link).toEqual({
+        title: "Rate limit bug",
+        url: "https://gitlab.com/acme/web/-/issues/42",
+        displayKey: "#42",
+      });
+      expect(paths).toEqual(["projects/acme%2Fweb/issues?iids[]=42&per_page=1"]);
+    }),
+  );
 });

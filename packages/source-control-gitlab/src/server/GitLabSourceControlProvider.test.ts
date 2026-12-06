@@ -9,6 +9,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import { ChildProcessSpawner } from "effect/process";
 
+import * as SourceControlRateLimit from "@t3tools/source-control-core/server/SourceControlRateLimit";
 import * as TestSourceControlHost from "@t3tools/source-control-testing/TestSourceControlHost";
 import * as GitLabCli from "./GitLabCli.ts";
 import * as GitLabSourceControlProvider from "./GitLabSourceControlProvider.ts";
@@ -245,6 +246,7 @@ it.effect.each([
           host,
           GitLabCli.layer.pipe(
             Layer.provide(host),
+            Layer.provide(SourceControlRateLimit.layer),
             Layer.provide(FileSystem.layerNoop({ readFileString: () => Effect.succeed("Body") })),
           ),
         ),
@@ -260,5 +262,36 @@ it.effect.each([
     });
     assert.strictEqual(requests.length, 2);
     assert.deepStrictEqual(requests[0], ["api", "projects/:fullpath"]);
+  }),
+);
+
+it.effect("reports rate-limit reason and reset time on SourceControlProviderError", () =>
+  Effect.gen(function* () {
+    const provider = yield* makeProvider({
+      createMergeRequest: () =>
+        Effect.fail(
+          new GitLabCli.GitLabCliRateLimitError({
+            operation: "execute",
+            command: "glab",
+            cwd: "/repo",
+            retryAt: Date.UTC(2026, 11, 6, 15, 30, 0),
+            cause: null,
+          }),
+        ),
+    });
+    const error = yield* provider
+      .createChangeRequest({
+        cwd: "/repo",
+        baseRefName: "main",
+        headSelector: "feat/fix",
+        title: "Fix",
+        bodyFile: "/tmp/body.md",
+      })
+      .pipe(Effect.flip);
+    assert.strictEqual(error.reason, "rate-limited");
+    assert.strictEqual(
+      error.detail,
+      "GitLab API rate limit exceeded. Requests resume at 2026-12-06 15:30:00 UTC.",
+    );
   }),
 );

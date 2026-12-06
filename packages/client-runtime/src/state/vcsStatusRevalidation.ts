@@ -27,11 +27,13 @@ export function createVcsStatusRevalidationAtomFamily<
   readonly connected?: (environmentId: EnvironmentId) => Atom.Atom<boolean>;
   readonly subscribeWake?: (wake: () => void) => () => void;
   readonly wakeDebounceMs?: number;
+  readonly minWakeIntervalMs?: number;
   readonly onRefreshed?: (result: AtomCommandResult<R, unknown>) => void;
 }) {
   const family = Atom.family((target: VcsStatusRevalidationTarget) => {
     const { environmentId, cwd } = target;
     const key = `${environmentId}:${cwd}`;
+    let lastWakeRefreshAt = Number.NEGATIVE_INFINITY;
 
     const refresh = async (registry: AtomRegistry.AtomRegistry) => {
       const refreshInput = (input.makeInput?.(cwd) ?? { cwd }) as TInput;
@@ -53,6 +55,15 @@ export function createVcsStatusRevalidationAtomFamily<
         if (timer !== undefined) clearTimeout(timer);
         timer = setTimeout(() => {
           timer = undefined;
+          // @effect-diagnostics-next-line globalDate:off - Cooldown runs in a DOM wake callback outside an Effect runtime.
+          const now = Date.now();
+          if (
+            input.minWakeIntervalMs !== undefined &&
+            now - lastWakeRefreshAt < input.minWakeIntervalMs
+          ) {
+            return;
+          }
+          lastWakeRefreshAt = now;
           void refresh(registry);
         }, input.wakeDebounceMs ?? 0);
       });
