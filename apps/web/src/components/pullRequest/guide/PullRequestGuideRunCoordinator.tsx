@@ -2,6 +2,7 @@ import { msg } from "gt-react";
 import type { AnyRouter } from "@tanstack/react-router";
 import type { PullRequestReviewGuideResult } from "@t3tools/contracts";
 import { CircleAlertIcon, CircleCheckIcon } from "lucide-react";
+import * as Cause from "effect/Cause";
 import { AsyncResult, type AtomRegistry } from "effect/reactivity";
 
 import { getClientSettings } from "~/hooks/useSettings";
@@ -157,9 +158,25 @@ function watchGuideRun(
       // Some browsers expose Notification but reject desktop presentation.
     }
   };
+  let rateLimitedUntil = 0;
   const unsubscribe = registry.subscribe(
     atom,
     (result) => {
+      if (result._tag === "Failure") {
+        const squashed = Cause.squash(result.cause);
+        if (
+          typeof squashed === "object" &&
+          squashed !== null &&
+          "reason" in squashed &&
+          squashed.reason === "rate-limited" &&
+          "retryAt" in squashed &&
+          typeof squashed.retryAt === "number"
+        ) {
+          rateLimitedUntil = squashed.retryAt;
+        }
+        return;
+      }
+      rateLimitedUntil = 0;
       const data = AsyncResult.getOrElse(result, () => null);
       if (data === null || data === seen) return;
       seen = data;
@@ -169,7 +186,10 @@ function watchGuideRun(
     { immediate: true },
   );
   subscribing = false;
-  const timer = setInterval(() => registry.refresh(atom), RUN_POLL_MS);
+  const timer = setInterval(() => {
+    if (Date.now() < rateLimitedUntil) return;
+    registry.refresh(atom);
+  }, RUN_POLL_MS);
   return () => {
     clearInterval(timer);
     unsubscribe();

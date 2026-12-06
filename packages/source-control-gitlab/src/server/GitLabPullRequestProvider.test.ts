@@ -4,6 +4,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as TestClock from "effect/testing/TestClock";
 
+import * as SourceControlRateLimit from "@t3tools/source-control-core/server/SourceControlRateLimit";
 import * as TestSourceControlHost from "@t3tools/source-control-testing/TestSourceControlHost";
 
 import * as GitLabCli from "./GitLabCli.ts";
@@ -20,63 +21,76 @@ it.effect.each(["merge"] as const)(
       const mergedHosts: string[] = [];
       const native = yield* GitLabCli.make.pipe(
         Effect.provide(
-          TestSourceControlHost.layer({
-            process: {
-              run: (input) => {
-                // glab prefers a remote named `gitlab` to `origin`. The checkout's
-                // selected repository must still own every request and mutation.
-                const host = input.env?.GITLAB_HOST ?? otherHost;
-                const path = input.args[1];
-                const mutation =
-                  input.args[0] === "mr" || (input.args.includes("POST") && path !== "graphql");
-                if (mutation) mergedHosts.push(host);
-                else readHosts.push(host);
-                const response = mutation
-                  ? {}
-                  : path === "graphql"
-                    ? {
-                        data: {
-                          project: {
-                            mergeRequests: {
-                              nodes: [
-                                { iid: "7", diffStatsSummary: { additions: 2, deletions: 1 } },
-                              ],
-                            },
-                            mergeRequest: {
-                              userPermissions: { adminMergeRequest: true },
-                              diffStatsSummary: { fileCount: 1 },
-                              diffStats: [{ path: "src/a.ts", additions: 2, deletions: 1 }],
-                            },
-                          },
-                        },
-                      }
-                    : path?.includes("merge_requests/")
+          Layer.mergeAll(
+            TestSourceControlHost.layer({
+              process: {
+                run: (input) => {
+                  // glab prefers a remote named `gitlab` to `origin`. The checkout's
+                  // selected repository must still own every request and mutation.
+                  const host = input.env?.GITLAB_HOST ?? otherHost;
+                  const path = input.args[1];
+                  const mutation =
+                    input.args[0] === "mr" || (input.args.includes("POST") && path !== "graphql");
+                  if (mutation) mergedHosts.push(host);
+                  else readHosts.push(host);
+                  const response = mutation
+                    ? {}
+                    : path === "graphql"
                       ? {
-                          iid: 7,
-                          title: "Merge request 7",
-                          web_url: `https://${host}/acme/web/-/merge_requests/7`,
-                          source_branch: "feature",
-                          target_branch: "main",
-                          created_at: "2026-07-01T00:00:00Z",
-                          updated_at: "2026-07-02T00:00:00Z",
-                          user: { can_merge: true },
-                          diff_refs: {
-                            head_sha: "a".repeat(40),
-                            base_sha: "b".repeat(40),
-                            start_sha: "b".repeat(40),
+                          data: {
+                            project: {
+                              mergeRequests: {
+                                nodes: [
+                                  {
+                                    iid: "7",
+                                    title: "Merge request 7",
+                                    webUrl: `https://${host}/acme/web/-/merge_requests/7`,
+                                    state: "opened",
+                                    updatedAt: "2026-07-02T00:00:00Z",
+                                    sourceBranch: "feature",
+                                    targetBranch: "main",
+                                    diffStatsSummary: { additions: 2, deletions: 1 },
+                                  },
+                                ],
+                              },
+                              mergeRequest: {
+                                userPermissions: { adminMergeRequest: true },
+                                diffStatsSummary: { additions: 2, deletions: 1, fileCount: 1 },
+                                diffStats: [{ path: "src/a.ts", additions: 2, deletions: 1 }],
+                              },
+                            },
                           },
                         }
-                      : path === "user"
-                        ? { username: "reviewer" }
-                        : path?.includes("/labels?") || path?.includes("/users?")
-                          ? []
-                          : { merge_method: "merge", squash_option: "default_off" };
-                return Effect.succeed(
-                  TestSourceControlHost.processOutput(JSON.stringify(response)),
-                );
+                      : path?.includes("merge_requests/")
+                        ? {
+                            iid: 7,
+                            title: "Merge request 7",
+                            web_url: `https://${host}/acme/web/-/merge_requests/7`,
+                            source_branch: "feature",
+                            target_branch: "main",
+                            created_at: "2026-07-01T00:00:00Z",
+                            updated_at: "2026-07-02T00:00:00Z",
+                            user: { can_merge: true },
+                            diff_refs: {
+                              head_sha: "a".repeat(40),
+                              base_sha: "b".repeat(40),
+                              start_sha: "b".repeat(40),
+                            },
+                          }
+                        : path === "user"
+                          ? { username: "reviewer" }
+                          : path?.includes("/labels?") || path?.includes("/users?")
+                            ? []
+                            : { merge_method: "merge", squash_option: "default_off" };
+                  return Effect.succeed(
+                    TestSourceControlHost.processOutput(JSON.stringify(response)),
+                  );
+                },
               },
-            },
-          }).pipe(Layer.merge(FileSystem.layerNoop({}))),
+            }),
+            FileSystem.layerNoop({}),
+            SourceControlRateLimit.layer,
+          ),
         ),
       );
       const cli = yield* GitLabPullRequestCli.make.pipe(
@@ -114,7 +128,7 @@ it.effect.each(["merge"] as const)(
       yield* provider.searchRepositoryAuthors(reference);
       yield* provider.runAction({ ...reference, action });
 
-      expect(readHosts).toEqual(Array(action === "merge" ? 14 : 13).fill(selectedHost));
+      expect(readHosts).toEqual(Array(action === "merge" ? 10 : 9).fill(selectedHost));
       expect({ url: detail.url, mutatedHosts: mergedHosts }).toEqual({
         url: `https://${selectedHost}/acme/web/-/merge_requests/7`,
         mutatedHosts: [selectedHost],
@@ -446,13 +460,31 @@ describe("merge request reads", () => {
   };
 
   const countingProvider = Effect.gen(function* () {
-    const calls = { detail: 0, mergeCapabilities: 0 };
+    const calls = { detail: 0, summary: 0, mergeCapabilities: 0 };
     const host = { viewerCanMerge: true, isDraft: false };
     const provider = yield* make.pipe(
       Effect.provide(
         Layer.mock(GitLabPullRequestCli.GitLabPullRequestCli)({
           listMergeRequestStats: () => Effect.succeed([]),
           getListStates: () => Effect.succeed(new Map()),
+          getMergeRequestSummaries: (input) =>
+            Effect.sync(() => {
+              calls.summary += 1;
+              return new Map(
+                input.numbers.map((number) => [
+                  number,
+                  {
+                    number,
+                    title: detail.title,
+                    url: detail.url,
+                    headBranch: detail.headBranch,
+                    baseBranch: detail.baseBranch,
+                    state: detail.state,
+                    updatedAt: detail.updatedAt,
+                  },
+                ]),
+              );
+            }),
           getMergeRequestDetail: (input) =>
             Effect.sync(() => {
               calls.detail += 1;
@@ -631,6 +663,34 @@ describe("optional activity reads", () => {
         reviewerUsers: [],
         diffRefs: currentRefs,
       }),
+    getMergeRequestBase: () =>
+      Effect.succeed({
+        number: 7,
+        title: "Merge request 7",
+        url: webUrl,
+        author: null,
+        headBranch: "feat/page",
+        baseBranch: "main",
+        state: "open" as const,
+        isDraft: false,
+        mergeability: "mergeable" as const,
+        additions: 0,
+        deletions: 0,
+        createdAt: "2026-07-01T00:00:00Z",
+        updatedAt: "2026-07-02T00:00:00Z",
+        reviewRequestLogins: [],
+        labels: [],
+        body: "",
+        changedFiles: 1,
+        mergedAt: null,
+        closedAt: null,
+        reviewers: [],
+        checks: [],
+        viewerCanMerge: true,
+        reviewerIds: [],
+        reviewerUsers: [],
+        diffRefs: currentRefs,
+      }),
     listNotes: () => Effect.succeed({ comments: [comment], truncated: false }),
     listCommits: () => Effect.succeed([commit]),
     listDiscussions: () =>
@@ -756,6 +816,11 @@ describe("optional activity reads", () => {
                 ...detail,
                 diffRefs: ++detailReads === 1 ? { ...currentRefs, headSha: "head1" } : currentRefs,
               })),
+            getMergeRequestBase: () =>
+              Effect.map(reads.getMergeRequestBase(), (detail) => ({
+                ...detail,
+                diffRefs: ++detailReads === 1 ? { ...currentRefs, headSha: "head1" } : currentRefs,
+              })),
             listDiscussions: () =>
               Effect.succeed({
                 threads: [thread("current"), thread("moved"), thread("unplaced")],
@@ -799,6 +864,7 @@ describe("optional activity reads", () => {
               ),
             listReactions: () => Effect.fail(new GitLabCli.GitLabCliCommandError(context)),
             getMergeRequestDetail: () => Effect.fail(new GitLabCli.GitLabCliCommandError(context)),
+            getMergeRequestBase: () => Effect.fail(new GitLabCli.GitLabCliCommandError(context)),
           }),
         ),
       );
@@ -863,6 +929,8 @@ describe("review decisions", () => {
             }),
           ...overrides,
           getMergeRequestDetail: () => Effect.succeed(detail),
+          getMergeRequestBase: () => Effect.succeed(detail),
+          getMergeRequestSummaries: () => Effect.succeed(null),
           getListStates,
           listMergeRequestStats: () =>
             Effect.succeed([{ repository: "acme/web", number: 7, additions: 40, deletions: 2 }]),

@@ -46,3 +46,14 @@ it.effect("does not let an older success clear a concurrent pause", () =>
     assert.equal((yield* Effect.flip(limits.check(github))).retryAt, 30_000);
   }).pipe(Effect.provide(SourceControlRateLimit.layer)),
 );
+it.effect("returns the fallback cooldown retryAt when no provider reset header is given", () =>
+  Effect.gen(function* () {
+    yield* TestClock.setTime(1_000);
+    const limits = yield* SourceControlRateLimit.SourceControlRateLimit;
+    const lease = yield* limits.check(github);
+    const retryAt = yield* limits.recordRateLimit({ ...github, lease });
+
+    assert.equal(retryAt, 31_000);
+    assert.equal((yield* Effect.flip(limits.check(github))).retryAt, 31_000);
+  }).pipe(Effect.provide(SourceControlRateLimit.layer)),
+);

@@ -1,9 +1,13 @@
 import { removeAgentCredits } from "@t3tools/source-control-core/server/mergeMessage";
 import { SourceControlProviderKind } from "@t3tools/contracts";
 import * as Cache from "effect/Cache";
+import * as Clock from "effect/Clock";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Option from "effect/Option";
+import * as Request from "effect/Request";
+import * as RequestResolver from "effect/RequestResolver";
 import type {
   PullRequestActor,
   PullRequestCapabilities,
@@ -19,8 +23,10 @@ import {
   type PullRequestProviderFailure,
   type ProviderChangeRequestActivity,
   type ProviderChangeRequestDetail,
+  type ProviderChangeRequestSummary,
   type PullRequestProviderApi,
 } from "@t3tools/source-control-core/server/PullRequestProvider";
+import * as SourceControlRateLimit from "@t3tools/source-control-core/server/SourceControlRateLimit";
 import { definition } from "../shared/definition.ts";
 
 const CAPABILITIES: PullRequestCapabilities = {
@@ -105,14 +111,38 @@ const READ_CACHE_CAPACITY = 256;
 /** A host's GitLab version only changes on upgrade. */
 const GRAPHQL_LIST_SUPPORT_TTL = Duration.hours(1);
 
+const SUMMARY_BATCH_SIZE = 100;
+
+class GitLabSummaryRequest extends Request.TaggedClass("GitLabSummaryRequest")<
+  {
+    readonly cwd: string;
+    readonly host: string;
+    readonly repository: string;
+    readonly number: number;
+    readonly interactive: boolean;
+  },
+  ProviderChangeRequestSummary | null,
+  GitLabPullRequestCli.GitLabPullRequestCliError
+> {}
+
 function gitLabProviderFailure(
   error: GitLabPullRequestCli.GitLabPullRequestCliError,
 ): PullRequestProviderFailure {
   if (error._tag === "GitLabCliUnavailableError") return { reason: "missing-tool" };
   if (error._tag === "GitLabCliAuthenticationError") return { reason: "unauthenticated" };
-  if (error._tag === "GitLabCliRateLimitError") return { reason: "rate-limited" };
+  if (error._tag === "GitLabCliRateLimitError") {
+    return {
+      reason: "rate-limited",
+      ...(error.retryAt === undefined ? {} : { retryAt: error.retryAt }),
+    };
+  }
   if (error._tag === "GitLabMergeRequestNotFoundError") return { reason: "not-found" };
   return { reason: "failed" };
+}
+
+function isFatalGitLabError(error: GitLabPullRequestCli.GitLabPullRequestCliError): boolean {
+  const { reason } = gitLabProviderFailure(error);
+  return reason === "rate-limited" || reason === "unauthenticated" || reason === "missing-tool";
 }
 
 // GitLab keeps a thread on the latest diff while its line survives, so older refs mean the code moved.
@@ -141,6 +171,46 @@ export const make = Effect.gen(function* () {
       timeToLive: (exit) => (Exit.isSuccess(exit) ? MERGE_REQUEST_DETAIL_TTL : Duration.zero),
     },
   );
+  const graphqlSummaryUnsupportedUntil = new Map<string, number>();
+  const summaryResolver = RequestResolver.makeWith<GitLabSummaryRequest>({
+    batchKey: (entry) =>
+      JSON.stringify([
+        entry.request.cwd,
+        entry.request.host,
+        entry.request.repository,
+        entry.request.interactive,
+      ]),
+    delay: Effect.yieldNow,
+    collectWhile: (entries) => entries.size < SUMMARY_BATCH_SIZE,
+    runAll: Effect.fnUntraced(function* (entries) {
+      const first = entries[0];
+      if (first === undefined) return;
+      const numbers = [...new Set(entries.map((entry) => entry.request.number))];
+      const exit = yield* Effect.exit(
+        cli
+          .getMergeRequestSummaries({
+            cwd: first.request.cwd,
+            host: first.request.host,
+            repository: first.request.repository,
+            numbers,
+          })
+          .pipe(
+            Effect.provideService(SourceControlRateLimit.Interactive, first.request.interactive),
+          ),
+      );
+      if (Exit.isFailure(exit)) {
+        const failure = Exit.failCause(exit.cause);
+        for (const entry of entries) {
+          entry.completeUnsafe(failure);
+        }
+        return;
+      }
+      const summaries = exit.value;
+      for (const entry of entries) {
+        entry.completeUnsafe(Exit.succeed(summaries?.get(entry.request.number) ?? null));
+      }
+    }),
+  });
   const graphqlListSupport = yield* Cache.makeWith(
     (key: string) => {
       const [cwd, host] = JSON.parse(key) as [string, string | undefined];
@@ -177,6 +247,11 @@ export const make = Effect.gen(function* () {
     readonly repository: string;
     readonly number: number;
   }) => JSON.stringify([input.cwd, input.repository, input.number, input.host]);
+  const projectCapabilitiesKey = (input: {
+    readonly cwd: string;
+    readonly host: string;
+    readonly repository: string;
+  }) => JSON.stringify([input.cwd, input.repository, input.host]);
   const mergeRequestDetail = (input: {
     readonly cwd: string;
     readonly host: string;
@@ -248,17 +323,14 @@ export const make = Effect.gen(function* () {
     fallback: A,
   ) =>
     read.pipe(
-      Effect.catch((error) => {
-        const { reason } = gitLabProviderFailure(error);
-        return reason === "rate-limited" ||
-          reason === "unauthenticated" ||
-          reason === "missing-tool"
-          ? Effect.fail(error)
-          : Effect.succeed(fallback);
-      }),
+      Effect.catchIf(
+        (error) => !isFatalGitLabError(error),
+        () => Effect.succeed(fallback),
+      ),
     );
 
-  // The rows were already read, so even a rate limit only leaves their states unknown.
+  // The rows were already read, so even a rate limit (already recorded by GitLabCli) only leaves
+  // their approval and pipeline states unknown.
   const listStates = (input: Parameters<typeof cli.getListStates>[0]) =>
     cli.getListStates(input).pipe(
       Effect.catch((error) =>
@@ -268,6 +340,25 @@ export const make = Effect.gen(function* () {
         }).pipe(Effect.as<ReadonlyMap<number, GitLabMergeRequestListState>>(new Map())),
       ),
     );
+
+  const summaryFallback = (input: {
+    readonly cwd: string;
+    readonly host: string;
+    readonly repository: string;
+    readonly number: number;
+  }) =>
+    Effect.all(
+      [
+        mergeRequestWithStats(input, cli.getMergeRequestBase(input)),
+        listStates({
+          cwd: input.cwd,
+          host: input.host,
+          repository: input.repository,
+          numbers: [input.number],
+        }),
+      ],
+      { concurrency: 2 },
+    ).pipe(Effect.map(([mergeRequest, states]) => withListState(mergeRequest, states)));
 
   // REST omits line counts; the CLI recovers optional stats failures per batch.
   const mergeRequestWithStats = (
@@ -298,6 +389,7 @@ export const make = Effect.gen(function* () {
   const provider: PullRequestProviderApi = {
     kind: SourceControlProviderKind.make("gitlab"),
     capabilities: CAPABILITIES,
+    batchesReads: true,
     mergeMessageRewrite: removeAgentCredits,
     unavailableRequirement: UNAVAILABLE_REQUIREMENT,
 
@@ -306,7 +398,10 @@ export const make = Effect.gen(function* () {
     listChangeRequests: (input) =>
       Cache.get(graphqlListSupport, JSON.stringify([input.cwd, input.host])).pipe(
         // Without a known version the REST list still answers, only with fewer filters.
-        Effect.orElseSucceed(() => false),
+        Effect.catchIf(
+          (error) => !isFatalGitLabError(error),
+          () => Effect.succeed(false),
+        ),
         Effect.flatMap((graphql) =>
           cli.listMergeRequests({
             cwd: input.cwd,
@@ -365,45 +460,75 @@ export const make = Effect.gen(function* () {
       );
     },
 
-    // Merge settings only affect the detail panel's actions.
+    // Reuse the cached detail when warm, otherwise a single plain REST read suffices for previews.
     getChangeRequestPreview: (input) =>
-      cli
-        .getMergeRequestDetail({ ...input, maintainerEdits: false })
-        .pipe(Effect.mapError(fail("getChangeRequestPreview"))),
-
-    getChangeRequestSummary: (input) =>
-      Effect.all(
-        [
-          mergeRequestWithStats(
-            input,
-            cli.getMergeRequestDetail({ ...input, maintainerEdits: false }),
-          ),
-          listStates({
-            cwd: input.cwd,
-            host: input.host,
-            repository: input.repository,
-            numbers: [input.number],
-          }),
-        ],
-        { concurrency: 2 },
-      ).pipe(
-        Effect.map(([mergeRequest, states]) => withListState(mergeRequest, states)),
-        Effect.mapError(fail("getChangeRequestSummary")),
+      Cache.getOption(mergeRequestDetails, detailKey(input)).pipe(
+        Effect.flatMap((cached) =>
+          Option.isSome(cached) ? Effect.succeed(cached.value) : cli.getMergeRequestBase(input),
+        ),
+        Effect.mapError(fail("getChangeRequestPreview")),
       ),
 
-    getChangeRequest: (input) =>
-      Effect.all(
-        [
-          mergeRequestWithStats(input, mergeRequestDetail(input)),
-          Cache.get(
-            projectMergeCapabilities,
-            JSON.stringify([input.cwd, input.repository, input.host]),
+    getChangeRequestSummary: Effect.fn("GitLabPullRequestProvider.getChangeRequestSummary")(
+      function* (input) {
+        const hostKey = `${input.cwd}\0${input.host}`;
+        const now = yield* Clock.currentTimeMillis;
+        const unsupportedUntil = graphqlSummaryUnsupportedUntil.get(hostKey) ?? 0;
+        if (unsupportedUntil > now) {
+          return yield* summaryFallback(input);
+        }
+        const interactive = yield* SourceControlRateLimit.Interactive;
+        const batched = yield* Effect.request(
+          new GitLabSummaryRequest({ ...input, interactive }),
+          summaryResolver,
+        ).pipe(
+          Effect.catchIf(
+            (error) =>
+              !isFatalGitLabError(error) && error._tag !== "GitLabMergeRequestNotFoundError",
+            () => {
+              if (graphqlSummaryUnsupportedUntil.size >= READ_CACHE_CAPACITY) {
+                const oldest = graphqlSummaryUnsupportedUntil.keys().next().value;
+                if (oldest !== undefined) graphqlSummaryUnsupportedUntil.delete(oldest);
+              }
+              graphqlSummaryUnsupportedUntil.set(
+                hostKey,
+                now + Duration.toMillis(GRAPHQL_LIST_SUPPORT_TTL),
+              );
+              return Effect.succeed<ProviderChangeRequestSummary | null>(null);
+            },
           ),
-        ],
-        { concurrency: 2 },
-      ).pipe(
-        Effect.mapError(fail("getChangeRequest")),
-        Effect.map(([mergeRequest, mergeCapabilities]): ProviderChangeRequestDetail => ({
+        );
+        return batched ?? (yield* summaryFallback(input));
+      },
+      (effect) => effect.pipe(Effect.mapError(fail("getChangeRequestSummary"))),
+    ),
+
+    getChangeRequest: Effect.fn("GitLabPullRequestProvider.getChangeRequest")(
+      function* (input) {
+        const [rawDetail, mergeCapabilities] = yield* Effect.all(
+          [
+            mergeRequestDetail(input),
+            Cache.get(projectMergeCapabilities, projectCapabilitiesKey(input)),
+          ],
+          { concurrency: 2 },
+        );
+        const mergeRequest =
+          rawDetail.hasDiffStats === true
+            ? rawDetail
+            : yield* cli
+                .listMergeRequestStats({
+                  cwd: input.cwd,
+                  host: input.host,
+                  changeRequests: [input],
+                })
+                .pipe(
+                  Effect.map(([stat]) =>
+                    stat === undefined
+                      ? rawDetail
+                      : { ...rawDetail, additions: stat.additions, deletions: stat.deletions },
+                  ),
+                );
+        return {
           ...mergeRequest,
           mergeCapabilities,
           viewerPermissions: gitLabViewerPermissions(mergeRequest),
@@ -417,8 +542,10 @@ export const make = Effect.gen(function* () {
           ...(mergeRequest.divergedCommits === undefined
             ? {}
             : { behindBy: mergeRequest.divergedCommits }),
-        })),
-      ),
+        } satisfies ProviderChangeRequestDetail;
+      },
+      (effect) => effect.pipe(Effect.mapError(fail("getChangeRequest"))),
+    ),
 
     getChangeRequestWatchFingerprint: (input) =>
       cli
@@ -444,7 +571,7 @@ export const make = Effect.gen(function* () {
           }),
           // Fresh, not the cached detail: refs from before a push would mark every thread outdated.
           recoverRead(
-            cli.getMergeRequestDetail({ ...input, downstreamChecks: false }).pipe(
+            cli.getMergeRequestBase(input).pipe(
               Effect.map((mergeRequest) => ({
                 url: mergeRequest.url,
                 diffRefs: mergeRequest.diffRefs,
@@ -517,7 +644,11 @@ export const make = Effect.gen(function* () {
     // through on, and access granted or withdrawn within the minute must count.
     getViewerPermissions: (input) =>
       cli
-        .getMergeRequestDetail({ ...input, downstreamChecks: false })
+        .getMergeRequestDetail({
+          ...input,
+          downstreamChecks: false,
+          includeDivergedCommits: false,
+        })
         .pipe(Effect.mapError(fail("getViewerPermissions")), Effect.map(gitLabViewerPermissions)),
 
     forgetChangeRequestReads,

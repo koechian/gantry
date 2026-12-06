@@ -48,6 +48,7 @@ export const vcsStatusRevalidation = createVcsStatusRevalidationAtomFamily({
   makeInput: (cwd) => ({ cwd, omitResult: true }),
   subscribeWake: subscribeDocumentReturn,
   wakeDebounceMs: 250,
+  minWakeIntervalMs: 30_000,
 });
 
 export const vcsBranchRevalidation = createVcsStatusRevalidationAtomFamily({

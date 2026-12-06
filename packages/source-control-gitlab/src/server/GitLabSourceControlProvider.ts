@@ -1,8 +1,13 @@
-import { SourceControlProviderKind } from "@t3tools/contracts";
+import {
+  SourceControlProviderError,
+  SourceControlProviderKind,
+  type ChangeRequest,
+  type SourceControlFailureReason,
+} from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
 import * as Schema from "effect/Schema";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
-import { SourceControlProviderError, type ChangeRequest } from "@t3tools/contracts";
 import {
   parseGitRemoteHost,
   unknownRemoteProvider as unknownHostProvider,
@@ -180,6 +185,37 @@ export const discovery = {
     "Install the GitLab command-line tool (`glab`) from https://gitlab.com/gitlab-org/cli or your package manager (for example `brew install glab`).",
 } satisfies SourceControlCliDiscoverySpec;
 
+function rateLimitReset(retryAt: number | undefined): string {
+  return Option.match(Option.flatMap(Option.fromNullishOr(retryAt), DateTime.make), {
+    onNone: () => "when the limit resets",
+    onSome: (reset) => `at ${DateTime.formatIso(reset).slice(0, 19).replace("T", " ")} UTC`,
+  });
+}
+
+function cliFailureFields(error: GitLabCli.GitLabCliError): {
+  readonly detail: string;
+  readonly reason?: SourceControlFailureReason;
+} {
+  switch (error._tag) {
+    case "GitLabCliUnavailableError":
+      return { detail: error.detail, reason: "missing-tool" };
+    case "GitLabCliAuthenticationError":
+      return { detail: error.detail, reason: "unauthenticated" };
+    case "GitLabCliRateLimitError":
+      return {
+        detail:
+          error.retryAt === undefined
+            ? error.detail
+            : `GitLab API rate limit exceeded. Requests resume ${rateLimitReset(error.retryAt)}.`,
+        reason: "rate-limited",
+      };
+    case "GitLabMergeRequestNotFoundError":
+      return { detail: error.detail, reason: "not-found" };
+    default:
+      return { detail: error.detail };
+  }
+}
+
 export const make = Effect.gen(function* () {
   const gitlab = yield* GitLabCli.GitLabCli;
   const { git } = yield* SourceControlHost.SourceControlHost;
@@ -277,7 +313,7 @@ export const make = Effect.gen(function* () {
                   reference: SourceControlProvider.transportSafeSourceControlErrorValue(
                     input.headSelector,
                   ),
-                  detail: error.detail,
+                  ...cliFailureFields(error),
                   cause: error,
                 }),
             ),
@@ -297,7 +333,7 @@ export const make = Effect.gen(function* () {
               reference: SourceControlProvider.transportSafeSourceControlErrorValue(
                 input.reference,
               ),
-              detail: error.detail,
+              ...cliFailureFields(error),
               cause: error,
             }),
         ),
@@ -329,7 +365,7 @@ export const make = Effect.gen(function* () {
                   reference: SourceControlProvider.transportSafeSourceControlErrorValue(
                     input.headSelector,
                   ),
-                  detail: error.detail,
+                  ...cliFailureFields(error),
                   cause: error,
                 }),
             ),
@@ -349,7 +385,7 @@ export const make = Effect.gen(function* () {
                 repository: SourceControlProvider.transportSafeSourceControlErrorValue(
                   input.repository,
                 ),
-                detail: error.detail,
+                ...cliFailureFields(error),
                 cause: error,
               }),
           ),
@@ -368,7 +404,7 @@ export const make = Effect.gen(function* () {
               repository: SourceControlProvider.transportSafeSourceControlErrorValue(
                 input.repository,
               ),
-              detail: error.detail,
+              ...cliFailureFields(error),
               cause: error,
             }),
         ),
@@ -383,7 +419,7 @@ export const make = Effect.gen(function* () {
               operation: "getDefaultBranch",
               command: error.command,
               cwd: input.cwd,
-              detail: error.detail,
+              ...cliFailureFields(error),
               cause: error,
             }),
         ),
@@ -402,7 +438,7 @@ export const make = Effect.gen(function* () {
                 reference: SourceControlProvider.transportSafeSourceControlErrorValue(
                   input.reference,
                 ),
-                detail: error.detail,
+                ...cliFailureFields(error),
                 cause: error,
               }),
           ),

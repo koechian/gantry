@@ -602,6 +602,24 @@ const refreshOnSignalWhileRead =
     );
   };
 
+function rateLimitRetryAt(result: AsyncResult.AsyncResult<unknown, unknown>): number | undefined {
+  if (result._tag !== "Failure") return undefined;
+  let current: unknown = Cause.squash(result.cause);
+  for (let depth = 0; depth < 4 && current !== null && typeof current === "object"; depth++) {
+    if (
+      "reason" in current &&
+      current.reason === "rate-limited" &&
+      "retryAt" in current &&
+      typeof current.retryAt === "number" &&
+      Number.isFinite(current.retryAt)
+    ) {
+      return current.retryAt;
+    }
+    current = "cause" in current ? current.cause : undefined;
+  }
+  return undefined;
+}
+
 const refreshEveryUntilFinal =
   <V>(intervalMs: number, isFinal: (value: V) => boolean) =>
   <A extends V>(self: Atom.Atom<A>): Atom.Atom<A> =>
@@ -610,8 +628,12 @@ const refreshEveryUntilFinal =
       (get) => {
         const value = get(self);
         if (!isFinal(value)) {
+          const retryAt = AsyncResult.isAsyncResult(value) ? rateLimitRetryAt(value) : undefined;
+          // @effect-diagnostics-next-line globalDate:off - `retryAt` uses epoch ms.
+          const now = Date.now();
+          const delayMs = retryAt === undefined ? intervalMs : Math.max(intervalMs, retryAt - now);
           // @effect-diagnostics-next-line globalTimers:off - Mirrors `Atom.withRefresh`, outside an Effect runtime.
-          const handle = setTimeout(() => get.refresh(self), intervalMs);
+          const handle = setTimeout(() => get.refresh(self), delayMs);
           get.addFinalizer(() => clearTimeout(handle));
         }
         return value;
@@ -621,6 +643,9 @@ const refreshEveryUntilFinal =
 
 const isStale = (result: AsyncResult.AsyncResult<unknown, unknown>, staleTimeMs: number) => {
   if (result.waiting) return false;
+  const retryAt = rateLimitRetryAt(result);
+  // @effect-diagnostics-next-line globalDate:off - `AsyncResult` timestamps and `retryAt` use epoch ms.
+  if (retryAt !== undefined && Date.now() < retryAt) return false;
   const success =
     result._tag === "Failure" ? Option.getOrUndefined(result.previousSuccess) : result;
   if (success?._tag !== "Success") return result._tag === "Failure";

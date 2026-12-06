@@ -1,4 +1,6 @@
+import * as Cache from "effect/Cache";
 import * as Context from "effect/Context";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
@@ -7,10 +9,12 @@ import * as Match from "effect/Match";
 import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
+import * as Semaphore from "effect/Semaphore";
 import type * as DateTime from "effect/DateTime";
 
 import {
   GitRefName,
+  SourceControlProviderKind,
   TrimmedNonEmptyString,
   VcsProcessExitError,
   type SourceControlRepositoryVisibility,
@@ -21,6 +25,7 @@ import {
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { parseGitRemoteHost } from "@t3tools/source-control-core/shared/definition";
 import * as SourceControlHost from "@t3tools/source-control-core/server/SourceControlHost";
+import * as SourceControlRateLimit from "@t3tools/source-control-core/server/SourceControlRateLimit";
 import {
   decodeGitLabMergeRequestJson,
   decodeGitLabMergeRequestListJson,
@@ -30,6 +35,12 @@ import {
 import * as SourceControlProvider from "@t3tools/source-control-core/server/SourceControlProvider";
 
 const DEFAULT_TIMEOUT_MS = 30_000;
+const GLAB_PROCESS_CONCURRENCY = 4;
+const GLAB_CONCURRENCY = { key: "glab", limit: GLAB_PROCESS_CONCURRENCY } as const;
+const SOURCE_PROJECT_PATH_TTL = Duration.hours(1);
+const SOURCE_PROJECT_PATH_CAPACITY = 512;
+const CHECKOUT_REMOTE_HOST_TTL = Duration.minutes(5);
+const CHECKOUT_REMOTE_HOST_CAPACITY = 256;
 const isVcsProcessExitError = Schema.is(VcsProcessExitError);
 // GitLab allows ~1M-character descriptions; glab's JSON escaping (`\u003c`) can grow one sixfold.
 const MERGE_REQUEST_LIST_MAX_BYTES = 8_000_000;
@@ -78,7 +89,10 @@ export class GitLabCliAuthenticationError extends Schema.TaggedError<GitLabCliAu
 
 export class GitLabCliRateLimitError extends Schema.TaggedError<GitLabCliRateLimitError>()(
   "GitLabCliRateLimitError",
-  gitLabCliExecutionErrorContext,
+  {
+    ...gitLabCliExecutionErrorContext,
+    retryAt: Schema.optional(Schema.Number),
+  },
 ) {
   get detail(): string {
     return "GitLab API rate limit exceeded.";
@@ -480,12 +494,21 @@ function parseRepositoryLookup(repository: string): {
   }
 }
 
+// go-gitlab (used by `glab mr *`) formats 429s as `GET <url>: 429 {message: Retry later}` without
+// "HTTP 429" or "Too Many Requests", so match both `glab api` and `glab mr *` rate-limit formats.
+const GITLAB_RATE_LIMIT_PATTERN =
+  /\b(?:http\s+429|status(?:\s+code)?[:\s]+429|429\s+too many requests)\b|:\s*429\b|\b429\b[^\n]*\bretry later\b/i;
+
 // glab prints a missing project or merge request as a bare 404, and an expired
 // OAuth login as an `invalid_grant` refresh failure without suggesting `glab auth login`.
 const classifyGlabFailure = (stderr: string): VcsProcessExitFailureKind | null => {
   const normalized = stderr.toLowerCase();
   if (normalized.includes("glab auth login") || normalized.includes("invalid_grant")) {
     return "authentication";
+  }
+
+  if (GITLAB_RATE_LIMIT_PATTERN.test(normalized)) {
+    return "rate-limited";
   }
 
   if (normalized.includes("not found") || normalized.includes("404")) {
@@ -523,57 +546,142 @@ export const make = Effect.gen(function* () {
   const { process } = yield* SourceControlHost.SourceControlHost;
   const fileSystem = yield* FileSystem.FileSystem;
   const environment = yield* HostProcess.Environment;
+  const rateLimits = yield* SourceControlRateLimit.SourceControlRateLimit;
+  const slots = yield* Semaphore.make(GLAB_PROCESS_CONCURRENCY);
   const defaultGitLabHost = defaultHost(environment);
   const defaultHostname = defaultGitLabHost.replace(/:\d+$/, "");
+  const cwdHosts = new Map<string, string>();
+
+  const rememberCwdHost = (cwd: string, host: string) => {
+    const normalized = hostOf(host);
+    if (normalized.length === 0) return;
+    cwdHosts.delete(cwd);
+    if (cwdHosts.size >= CHECKOUT_REMOTE_HOST_CAPACITY) {
+      const oldest = cwdHosts.keys().next().value;
+      if (oldest !== undefined) cwdHosts.delete(oldest);
+    }
+    cwdHosts.set(cwd, normalized);
+  };
 
   // With no host named, glab picks one from the checkout's remotes.
-  const checkoutHasOtherHost = (cwd: string) =>
-    process
-      .run({
-        operation: "GitLabCli.remotes",
-        command: "git",
-        args: ["remote", "-v"],
-        cwd,
-        allowNonZeroExit: true,
-      })
-      .pipe(
-        Effect.map((result) =>
-          result.stdout.split("\n").some((line) => {
-            const remote = parseGitRemoteHost(line.trim().split(/\s+/)[1] ?? "");
-            return remote !== null && remote.hostname !== defaultHostname;
+  const checkoutRemoteOtherHost = yield* Cache.makeWith(
+    (cwd: string) =>
+      process
+        .run({
+          operation: "GitLabCli.remotes",
+          command: "git",
+          args: ["remote", "-v"],
+          cwd,
+          allowNonZeroExit: true,
+        })
+        .pipe(
+          Effect.map((result) => {
+            let hasOtherHost = false;
+            for (const line of result.stdout.split("\n")) {
+              const remote = parseGitRemoteHost(line.trim().split(/\s+/)[1] ?? "");
+              if (remote === null) continue;
+              if (!cwdHosts.has(cwd)) rememberCwdHost(cwd, remote.host);
+              if (remote.hostname !== defaultHostname) hasOtherHost = true;
+            }
+            return hasOtherHost;
           }),
+          Effect.orElseSucceed(() => true),
         ),
-        Effect.orElseSucceed(() => true),
-      );
+    {
+      capacity: CHECKOUT_REMOTE_HOST_CAPACITY,
+      timeToLive: () => CHECKOUT_REMOTE_HOST_TTL,
+    },
+  );
 
   // Untraced: every caller is a named `GitLabCli.*` span already.
   const run = Effect.fnUntraced(function* (
     input: Parameters<GitLabCli["Service"]["execute"]>[0],
     mapError: (error: VcsError) => GitLabCliError,
   ) {
+    if (input.host !== undefined) rememberCwdHost(input.cwd, input.host);
     const namedHosts = [input.host, input.callerNamedHost].filter((host) => host !== undefined);
     const withholdToken =
       namedHosts.length > 0
         ? namedHosts.some((host) => hostOf(host) !== defaultGitLabHost)
-        : hasEnvironmentToken(environment) && (yield* checkoutHasOtherHost(input.cwd));
-    return yield* process
-      .run({
-        operation: "GitLabCli.execute",
-        command: "glab",
-        args: input.args,
-        cwd: input.cwd,
-        env: {
-          // glab may otherwise prefer a different checkout remote.
-          ...(input.host === undefined ? {} : { GITLAB_HOST: input.host }),
-          ...(withholdToken ? WITHOUT_ENVIRONMENT_TOKEN : {}),
-        },
-        classifyFailure: classifyGlabFailure,
-        notFoundDetail: "Merge request not found.",
-        timeoutMs: input.timeoutMs ?? DEFAULT_TIMEOUT_MS,
-        ...(input.stdin === undefined ? {} : { stdin: input.stdin }),
-        ...(input.maxOutputBytes === undefined ? {} : { maxOutputBytes: input.maxOutputBytes }),
-      })
-      .pipe(Effect.mapError(mapError));
+        : hasEnvironmentToken(environment) &&
+          (yield* Cache.get(checkoutRemoteOtherHost, input.cwd));
+    const rateLimitHost =
+      input.host !== undefined
+        ? hostOf(input.host)
+        : input.callerNamedHost !== undefined
+          ? hostOf(input.callerNamedHost)
+          : (cwdHosts.get(input.cwd) ?? defaultGitLabHost);
+    const rateLimitKey = {
+      provider: SourceControlProviderKind.make("gitlab"),
+      host: rateLimitHost,
+    };
+
+    // Wait for a slot before checking the host pause so queued calls fail at once after a 429
+    // instead of each spending another request against the exhausted limit.
+    return yield* slots.withPermits(1)(
+      Effect.gen(function* () {
+        const allowPaused = yield* SourceControlRateLimit.Interactive;
+        const lease = yield* rateLimits
+          .check(rateLimitKey, allowPaused ? { allowPaused: true } : undefined)
+          .pipe(
+            Effect.mapError(
+              (cause) =>
+                new GitLabCliRateLimitError({
+                  operation: "execute",
+                  command: "glab",
+                  cwd: input.cwd,
+                  retryAt: cause.retryAt,
+                  cause,
+                }),
+            ),
+          );
+        return yield* process
+          .run({
+            operation: "GitLabCli.execute",
+            command: "glab",
+            args: input.args,
+            cwd: input.cwd,
+            env: {
+              GLAB_CHECK_UPDATE: "false",
+              // glab may otherwise prefer a different checkout remote.
+              ...(input.host === undefined ? {} : { GITLAB_HOST: input.host }),
+              ...(withholdToken ? WITHOUT_ENVIRONMENT_TOKEN : {}),
+            },
+            classifyFailure: classifyGlabFailure,
+            concurrency: GLAB_CONCURRENCY,
+            notFoundDetail: "Merge request not found.",
+            timeoutMs: input.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+            ...(input.stdin === undefined ? {} : { stdin: input.stdin }),
+            ...(input.maxOutputBytes === undefined ? {} : { maxOutputBytes: input.maxOutputBytes }),
+          })
+          .pipe(
+            Effect.mapError(mapError),
+            Effect.tap(() => rateLimits.recordSuccess({ ...rateLimitKey, lease })),
+            Effect.catchTags({
+              GitLabCliRateLimitError: (error) =>
+                rateLimits
+                  .recordRateLimit({
+                    ...rateLimitKey,
+                    lease,
+                    ...(error.retryAt === undefined ? {} : { retryAt: error.retryAt }),
+                  })
+                  .pipe(
+                    Effect.flatMap((retryAt) =>
+                      Effect.fail(
+                        new GitLabCliRateLimitError({
+                          operation: error.operation,
+                          command: error.command,
+                          cwd: error.cwd,
+                          retryAt,
+                          cause: error.cause,
+                        }),
+                      ),
+                    ),
+                  ),
+            }),
+          );
+      }),
+    );
   });
 
   const execute: GitLabCli["Service"]["execute"] = (input) =>
@@ -606,6 +714,27 @@ export const make = Effect.gen(function* () {
     );
   };
 
+  const sourceProjectPathCache = yield* Cache.makeWith(
+    (key: string) => {
+      const [cwd, id] = JSON.parse(key) as [string, number];
+      return execute({ cwd, args: ["api", `projects/${id}`] }).pipe(
+        Effect.flatMap((result) => decodeGitLabProjectPath(result.stdout.trim())),
+        Effect.map((project): string | null => project.path_with_namespace),
+        Effect.catchIf(
+          (error) =>
+            error._tag !== "GitLabCliUnavailableError" &&
+            error._tag !== "GitLabCliAuthenticationError" &&
+            error._tag !== "GitLabCliRateLimitError",
+          () => Effect.succeed<string | null>(null),
+        ),
+      );
+    },
+    {
+      capacity: SOURCE_PROJECT_PATH_CAPACITY,
+      timeToLive: (exit) => (Exit.isSuccess(exit) ? SOURCE_PROJECT_PATH_TTL : Duration.zero),
+    },
+  );
+
   // glab's MR JSON names a fork's source project only by `source_project_id`.
   const resolveSourceProjectPaths = Effect.fn("GitLabCli.resolveSourceProjectPaths")(function* (
     cwd: string,
@@ -620,13 +749,10 @@ export const make = Effect.gen(function* () {
     yield* Effect.forEach(
       ids,
       (id) =>
-        execute({ cwd, args: ["api", `projects/${id}`] }).pipe(
-          Effect.flatMap((result) => decodeGitLabProjectPath(result.stdout.trim())),
-          Effect.map((project) => project.path_with_namespace),
-          Effect.orElseSucceed(() => null),
+        Cache.get(sourceProjectPathCache, JSON.stringify([cwd, id])).pipe(
           Effect.map((path) => void paths.set(id, path)),
         ),
-      { concurrency: 8, discard: true },
+      { concurrency: GLAB_PROCESS_CONCURRENCY, discard: true },
     );
     return records.map((record) =>
       record.unresolvedSourceProjectId === undefined
@@ -681,6 +807,11 @@ export const make = Effect.gen(function* () {
         const records = sourceProjectPaths
           ? yield* resolveSourceProjectPaths(input.cwd, decoded.success, sourceProjectPaths)
           : decoded.success;
+        const firstUrl = records[0]?.url;
+        if (firstUrl !== undefined) {
+          const parsedHost = URL.parse(firstUrl)?.host;
+          if (parsedHost !== undefined) rememberCwdHost(input.cwd, parsedHost);
+        }
         items.push(...records.map(toSummaryWithOptionalUpdatedAt));
         // Count raw entries: the decoder drops invalid ones, which would end paging early.
         const entries = decodeJsonArray(raw);
@@ -694,35 +825,26 @@ export const make = Effect.gen(function* () {
       }
       return items.slice(0, limit);
     }),
-    getMergeRequest: Effect.fn("GitLabCli.getMergeRequest")(function (input) {
-      return executeMergeRequest({
+    getMergeRequest: Effect.fn("GitLabCli.getMergeRequest")(function* (input) {
+      const result = yield* executeMergeRequest({
         cwd: input.cwd,
         reference: input.reference,
         args: ["mr", "view", "--output", "json", "--", input.reference],
-      }).pipe(
-        Effect.map((result) => result.stdout.trim()),
-        Effect.flatMap((raw) =>
-          Effect.sync(() => decodeGitLabMergeRequestJson(raw)).pipe(
-            Effect.flatMap((decoded) => {
-              if (!Result.isSuccess(decoded)) {
-                return Effect.fail(
-                  new GitLabMergeRequestDecodeError({
-                    operation: "getMergeRequest",
-                    command: "glab",
-                    cwd: input.cwd,
-                    reference: input.reference,
-                    cause: decoded.failure,
-                  }),
-                );
-              }
-
-              return resolveSourceProjectPaths(input.cwd, [decoded.success], new Map()).pipe(
-                Effect.map(([record]) => toSummaryWithOptionalUpdatedAt(record!)),
-              );
-            }),
-          ),
-        ),
-      );
+      });
+      const decoded = decodeGitLabMergeRequestJson(result.stdout.trim());
+      if (!Result.isSuccess(decoded)) {
+        return yield* new GitLabMergeRequestDecodeError({
+          operation: "getMergeRequest",
+          command: "glab",
+          cwd: input.cwd,
+          reference: input.reference,
+          cause: decoded.failure,
+        });
+      }
+      const parsedHost = URL.parse(decoded.success.url)?.host;
+      if (parsedHost !== undefined) rememberCwdHost(input.cwd, parsedHost);
+      const [record] = yield* resolveSourceProjectPaths(input.cwd, [decoded.success], new Map());
+      return toSummaryWithOptionalUpdatedAt(record!);
     }),
     getRepositoryCloneUrls: Effect.fn("GitLabCli.getRepositoryCloneUrls")(function (input) {
       const { host, projectPath } = parseRepositoryLookup(input.repository);

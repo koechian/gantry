@@ -6,8 +6,10 @@ import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import { ChildProcessSpawner } from "effect/process";
 
+import { VcsProcessExitError } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import type * as SourceControlHost from "@t3tools/source-control-core/server/SourceControlHost";
+import * as SourceControlRateLimit from "@t3tools/source-control-core/server/SourceControlRateLimit";
 import * as TestSourceControlHost from "@t3tools/source-control-testing/TestSourceControlHost";
 import * as GitLabCli from "./GitLabCli.ts";
 
@@ -15,6 +17,7 @@ const mockedRun = vi.fn<SourceControlHost.SourceControlHost["Service"]["process"
 const layer = it.layer(
   GitLabCli.layer.pipe(
     Layer.provide(TestSourceControlHost.layer({ process: { run: mockedRun } })),
+    Layer.provide(SourceControlRateLimit.layer),
     Layer.provideMerge(NodeServices.layer),
   ),
 );
@@ -276,7 +279,11 @@ layer("GitLabCli.layer", (it) => {
       yield* glab.getRepositoryCloneUrls({ cwd: "/repo", repository });
 
       expect(mockedRun).toHaveBeenCalledWith(
-        expect.objectContaining({ command: "glab", args, env }),
+        expect.objectContaining({
+          command: "glab",
+          args,
+          env: { GLAB_CHECK_UPDATE: "false", ...env },
+        }),
       );
     }),
   );
@@ -297,7 +304,9 @@ layer("GitLabCli.layer", (it) => {
         yield* glab.execute({ cwd: "/repo", host, args: ["api", "user"] });
 
         expect(mockedRun).toHaveBeenCalledWith(
-          expect.objectContaining({ env: { GITLAB_HOST: host, ...withheld } }),
+          expect.objectContaining({
+            env: { GLAB_CHECK_UPDATE: "false", GITLAB_HOST: host, ...withheld },
+          }),
         );
       }),
   );
@@ -321,22 +330,139 @@ layer("GitLabCli.layer", (it) => {
         const environments: Array<unknown> = [];
         const glab = yield* GitLabCli.make.pipe(
           Effect.provide(
-            TestSourceControlHost.layer({
-              process: {
-                run: (input) => {
-                  if (input.command === "git")
-                    return Effect.succeed(processOutput(`origin\t${remote} (fetch)\n`));
-                  environments.push(input.env);
-                  return Effect.succeed(processOutput("{}"));
+            Layer.merge(
+              TestSourceControlHost.layer({
+                process: {
+                  run: (input) => {
+                    if (input.command === "git")
+                      return Effect.succeed(processOutput(`origin\t${remote} (fetch)\n`));
+                    environments.push(input.env);
+                    return Effect.succeed(processOutput("{}"));
+                  },
                 },
-              },
-            }),
+              }),
+              SourceControlRateLimit.layer,
+            ),
           ),
           Effect.provideService(HostProcess.Environment, { GITLAB_TOKEN: "default-host-token" }),
         );
         yield* glab.checkoutMergeRequest({ cwd: "/repo", reference });
 
-        assert.deepStrictEqual(environments, [withheld]);
+        assert.deepStrictEqual(environments, [{ GLAB_CHECK_UPDATE: "false", ...withheld }]);
       }),
+  );
+  it.effect(
+    "preserves rate-limit failures, pauses background calls, and allows interactive calls",
+    () =>
+      Effect.gen(function* () {
+        const cause = new VcsProcessExitError({
+          operation: "GitLabCli.execute",
+          command: "glab",
+          cwd: "/repo",
+          exitCode: 1,
+          detail: "API rate limit exceeded.",
+          failureKind: "rate-limited",
+        });
+        mockedRun.mockReturnValueOnce(Effect.fail(cause));
+
+        const glab = yield* GitLabCli.GitLabCli;
+        const host = "rate-limit-pause.gitlab.test";
+        const error = yield* glab
+          .execute({ cwd: "/repo", host, args: ["api", "projects"] })
+          .pipe(Effect.flip);
+
+        assert.strictEqual(error._tag, "GitLabCliRateLimitError");
+        if (error._tag !== "GitLabCliRateLimitError") return;
+        assert.strictEqual(error.cause, cause);
+        assert.isNumber(error.retryAt);
+        const classifyFailure = mockedRun.mock.calls.at(-1)?.[0].classifyFailure;
+        assert.strictEqual(
+          classifyFailure?.(
+            "GET https://gitlab.com/api/v4/projects/1/merge_requests: 429 {message: Retry later}",
+          ),
+          "rate-limited",
+        );
+
+        // Background call while paused fails immediately without spawning glab.
+        const paused = yield* glab
+          .execute({ cwd: "/repo", host, args: ["api", "user"] })
+          .pipe(Effect.flip);
+        assert.strictEqual(paused._tag, "GitLabCliRateLimitError");
+        if (paused._tag !== "GitLabCliRateLimitError") return;
+        assert.strictEqual(paused.retryAt, error.retryAt);
+        expect(mockedRun).toHaveBeenCalledTimes(1);
+
+        // Interactive call bypasses the background pause.
+        mockedRun.mockReturnValueOnce(Effect.succeed(processOutput("{}")));
+        yield* glab
+          .execute({ cwd: "/repo", host, args: ["api", "user"] })
+          .pipe(Effect.provideService(SourceControlRateLimit.Interactive, true));
+        expect(mockedRun).toHaveBeenCalledTimes(2);
+      }),
+  );
+
+  it.effect("caches fork source project paths across MR list calls and propagates 429s", () =>
+    Effect.gen(function* () {
+      const forkMr = JSON.stringify([
+        {
+          iid: 10,
+          title: "Fork MR",
+          web_url: "https://gitlab.example.test/upstream/repo/-/merge_requests/10",
+          target_branch: "main",
+          source_branch: "feat",
+          source_project_id: 505,
+          target_project_id: 100,
+        },
+      ]);
+      mockedRun
+        .mockReturnValueOnce(Effect.succeed(processOutput(forkMr)))
+        .mockReturnValueOnce(
+          Effect.succeed(processOutput(JSON.stringify({ path_with_namespace: "forker/repo" }))),
+        )
+        .mockReturnValueOnce(Effect.succeed(processOutput(forkMr)));
+
+      const glab = yield* GitLabCli.GitLabCli;
+      const input = {
+        cwd: "/fork-repo",
+        headSelector: "forker:feat",
+        source: { refName: "feat", owner: "forker" },
+        state: "open" as const,
+      };
+      const first = yield* glab.listMergeRequests(input);
+      const second = yield* glab.listMergeRequests(input);
+      assert.strictEqual(first[0]?.headRepositoryNameWithOwner, "forker/repo");
+      assert.strictEqual(second[0]?.headRepositoryNameWithOwner, "forker/repo");
+      // 1 mr list + 1 projects/505 + 1 mr list (projects/505 served from cache).
+      expect(mockedRun).toHaveBeenCalledTimes(3);
+
+      // A 429 while resolving an uncached fork source project must propagate, not swallow.
+      const otherForkMr = JSON.stringify([
+        {
+          iid: 11,
+          title: "Other fork MR",
+          web_url: "https://fork-rate-limit.gitlab.test/upstream/repo/-/merge_requests/11",
+          target_branch: "main",
+          source_branch: "feat",
+          source_project_id: 606,
+          target_project_id: 100,
+        },
+      ]);
+      mockedRun.mockReturnValueOnce(Effect.succeed(processOutput(otherForkMr))).mockReturnValueOnce(
+        Effect.fail(
+          new VcsProcessExitError({
+            operation: "GitLabCli.execute",
+            command: "glab",
+            cwd: "/fork-rate-limit-repo",
+            exitCode: 1,
+            detail: "API rate limit exceeded.",
+            failureKind: "rate-limited",
+          }),
+        ),
+      );
+      const rateLimited = yield* glab
+        .listMergeRequests({ ...input, cwd: "/fork-rate-limit-repo" })
+        .pipe(Effect.flip);
+      assert.strictEqual(rateLimited._tag, "GitLabCliRateLimitError");
+    }),
   );
 });

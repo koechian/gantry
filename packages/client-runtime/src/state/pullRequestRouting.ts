@@ -64,6 +64,15 @@ const writes = new Set<string>([
   WS_METHODS.pullRequestsSetLabels,
 ]);
 const isRef = Schema.is(PullRequestRef);
+
+function isRateLimitedError(error: unknown): boolean {
+  let current: unknown = error;
+  for (let depth = 0; depth < 4 && current !== null && typeof current === "object"; depth++) {
+    if ("reason" in current && current.reason === "rate-limited") return true;
+    current = "cause" in current ? current.cause : undefined;
+  }
+  return false;
+}
 const hasState = Schema.is(
   Schema.Struct({ state: PullRequestState, isDraft: Schema.optional(Schema.Boolean) }),
 );
@@ -511,7 +520,9 @@ export function createPullRequestRouter(options?: PullRequestRouterOptions) {
         return yield* attempt.pipe(
           Effect.catchIf(
             (error) =>
-              (reads.has(tag) || rejectedBeforeDispatch(error)) && index + 1 < candidates.length,
+              !isRateLimitedError(error) &&
+              (reads.has(tag) || rejectedBeforeDispatch(error)) &&
+              index + 1 < candidates.length,
             () => visit(index + 1),
           ),
         );
@@ -554,7 +565,12 @@ export function createPullRequestRouter(options?: PullRequestRouterOptions) {
     const routed = routedRequest(tag, strictInput, source);
     return yield* (
       sourceEntry !== undefined && isLocal(sourceEntry)
-        ? source.pipe(Effect.catch(() => routed))
+        ? source.pipe(
+            Effect.catchIf(
+              (error) => !isRateLimitedError(error),
+              () => routed,
+            ),
+          )
         : routed
     ).pipe(
       Effect.catch((error) =>
