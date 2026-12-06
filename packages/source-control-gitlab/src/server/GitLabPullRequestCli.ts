@@ -61,6 +61,7 @@ import {
   decodeMergeRequestGraphqlListJson,
   decodeMergeRequestListJson,
   decodeMergeRequestFileStatsJson,
+  decodeMergeRequestSummariesJson,
   decodeMergeRequestWatchFingerprintJson,
   decodeMergeRequestStatsJson,
   decodeMutationErrorsJson,
@@ -81,6 +82,7 @@ import {
   LABEL_PERMISSION_GRAPHQL_QUERY,
   MERGE_MESSAGES_GRAPHQL_QUERY,
   MERGE_REQUEST_FILE_STATS_GRAPHQL_QUERY,
+  MERGE_REQUEST_SUMMARIES_GRAPHQL_QUERY,
   MERGE_REQUEST_WATCH_FINGERPRINT_GRAPHQL_QUERY,
   MERGE_REQUEST_STATS_GRAPHQL_QUERY,
   REPOSITORY_BLOBS_GRAPHQL_QUERY,
@@ -431,7 +433,28 @@ export class GitLabPullRequestCli extends Context.Service<
       readonly downstreamChecks?: boolean;
       /** `false` skips a fork's maintainer edits permission read, for views that never show it. */
       readonly maintainerEdits?: boolean;
+      /** `false` skips `include_diverged_commits_count=true` when the caller does not need divergence counts. */
+      readonly includeDivergedCommits?: boolean;
     }) => Effect.Effect<GitLabMergeRequestDetail, GitLabPullRequestCliError>;
+
+    /** Single plain REST MR read without diverged commits or follow-up GraphQL calls. */
+    readonly getMergeRequestBase: (input: {
+      readonly cwd: string;
+      readonly host?: string | undefined;
+      readonly repository: string;
+      readonly number: number;
+    }) => Effect.Effect<GitLabMergeRequestDetail, GitLabPullRequestCliError>;
+
+    /** Batch summary read for up to 100 merge requests of one repository in one GraphQL call. */
+    readonly getMergeRequestSummaries: (input: {
+      readonly cwd: string;
+      readonly host?: string | undefined;
+      readonly repository: string;
+      readonly numbers: ReadonlyArray<number>;
+    }) => Effect.Effect<
+      ReadonlyMap<number, ProviderChangeRequestSummary> | null,
+      GitLabPullRequestCliError
+    >;
 
     readonly readCheckLogs: (
       input: ProviderRepositoryRef & {
@@ -1625,13 +1648,16 @@ export const make = Effect.gen(function* () {
     readonly host?: string | undefined;
     readonly repository: string;
     readonly number: number;
+    readonly includeDivergedCommits?: boolean;
   }): Effect.Effect<GitLabMergeRequestDetail, GitLabPullRequestCliError> =>
     api({
       cwd: input.cwd,
       host: input.host,
-      path: `projects/${projectPath(input.repository)}/merge_requests/${input.number}?${query([
-        ["include_diverged_commits_count", "true"],
-      ])}`,
+      path: `projects/${projectPath(input.repository)}/merge_requests/${input.number}${
+        input.includeDivergedCommits === false
+          ? ""
+          : `?${query([["include_diverged_commits_count", "true"]])}`
+      }`,
     }).pipe(
       Effect.flatMap((result) => {
         const decoded = decodeMergeRequestDetailJson(result.stdout.trim());
@@ -2073,7 +2099,7 @@ export const make = Effect.gen(function* () {
         variables: { fullPath: input.repository, iid: String(input.number) },
         decode: decodeLabelPermissionJson,
       }),
-      { viewerCanEditLabels: false, labels: null },
+      { viewerCanEditLabels: false, labels: null, stats: null },
     );
 
   const sourceBranch = (input: {
@@ -2452,13 +2478,44 @@ export const make = Effect.gen(function* () {
       }),
     ),
 
+    getMergeRequestBase: Effect.fn("GitLabPullRequestCli.getMergeRequestBase")((input) =>
+      mergeRequestDetail({ ...input, includeDivergedCommits: false }),
+    ),
+
+    getMergeRequestSummaries: Effect.fn("GitLabPullRequestCli.getMergeRequestSummaries")(
+      function* (input) {
+        if (input.numbers.length === 0) return new Map();
+        return yield* graphqlRead({
+          cwd: input.cwd,
+          host: input.host,
+          operation: "getMergeRequestSummaries",
+          query: MERGE_REQUEST_SUMMARIES_GRAPHQL_QUERY,
+          variables: {
+            fullPath: input.repository,
+            iids: input.numbers.slice(0, MAX_PAGE_SIZE).map(String),
+          },
+          decode: decodeMergeRequestSummariesJson,
+        });
+      },
+    ),
+
     getMergeRequestDetail: Effect.fn("GitLabPullRequestCli.getMergeRequestDetail")(
       function* (input) {
         const [read, extras] = yield* Effect.all(
           [mergeRequestDetail(input), labelPermission(input)],
           { concurrency: 2 },
         );
-        const labeled = { ...read, labels: colourLabels(read.labels, extras.labels) };
+        const labeled = {
+          ...read,
+          labels: colourLabels(read.labels, extras.labels),
+          ...(extras.stats === null
+            ? {}
+            : {
+                additions: extras.stats.additions,
+                deletions: extras.stats.deletions,
+                hasDiffStats: true,
+              }),
+        };
         const viewerCanEditLabels = extras.viewerCanEditLabels;
         // Only a closed or merged merge request offers its branch for deletion, and only an open
         // fork's has maintainer edits to change, so each extra read is skipped elsewhere.
@@ -2748,7 +2805,7 @@ export const make = Effect.gen(function* () {
 
     listLabelCandidates: Effect.fn("GitLabPullRequestCli.listLabelCandidates")(function* (input) {
       const [mergeRequest, project] = yield* Effect.all(
-        [mergeRequestDetail(input), projectLabels(input)],
+        [mergeRequestDetail({ ...input, includeDivergedCommits: false }), projectLabels(input)],
         { concurrency: 2 },
       );
       const applied = new Set(mergeRequest.labels.map((label) => label.name));
@@ -2858,7 +2915,10 @@ export const make = Effect.gen(function* () {
     listReviewerCandidates: Effect.fn("GitLabPullRequestCli.listReviewerCandidates")(
       function (input) {
         return Effect.all(
-          [mergeRequestDetail(input), projectUsers({ ...input, search: input.query })],
+          [
+            mergeRequestDetail({ ...input, includeDivergedCommits: false }),
+            projectUsers({ ...input, search: input.query }),
+          ],
           {
             concurrency: 2,
           },
@@ -2901,7 +2961,7 @@ export const make = Effect.gen(function* () {
     ),
 
     setReviewerRequest: Effect.fn("GitLabPullRequestCli.setReviewerRequest")(function (input) {
-      return mergeRequestDetail(input).pipe(
+      return mergeRequestDetail({ ...input, includeDivergedCommits: false }).pipe(
         Effect.flatMap((mergeRequest) => {
           // GitLab replaces reviewer_ids wholesale.
           const ids = new Set(mergeRequest.reviewerIds);
@@ -3107,9 +3167,7 @@ export const make = Effect.gen(function* () {
         );
         // Line codes only steer GitLab's highlight of a range, so an unreadable diff falls back
         // to codes without the other side's counter rather than blocking the review.
-        const patch = yield* patchCovering(input, rangedFileHeaders, 1, "").pipe(
-          Effect.orElseSucceed(() => ""),
-        );
+        const patch = yield* orWhenUnanswered(patchCovering(input, rangedFileHeaders, 1, ""), "");
         yield* Effect.forEach(
           input.comments,
           (comment) =>

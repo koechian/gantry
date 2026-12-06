@@ -668,14 +668,15 @@ export const make = Effect.gen(function* () {
     if (Exit.isFailure(detailRead)) {
       if (Cause.hasInterruptsOnly(detailRead.cause))
         return yield* Effect.failCause(detailRead.cause);
-      lastReads.delete(group.key);
+      const reason = providerFailureReason(detailRead.cause);
       const unended = yield* endMergedSnapshots(group);
       if (unended.targets.length === 0) {
+        lastReads.delete(group.key);
         readFailures.delete(group.key);
         return;
       }
-      const reason = providerFailureReason(detailRead.cause);
       if (reason === "rate-limited") return;
+      lastReads.delete(group.key);
       // Transport and host failures can outlast the failure limit; keep the watch for recovery.
       if (reason === "failed") {
         readFailures.delete(group.key);

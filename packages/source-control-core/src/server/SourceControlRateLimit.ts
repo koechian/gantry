@@ -67,7 +67,7 @@ export class SourceControlRateLimit extends Context.Service<
     ) => Effect.Effect<number, SourceControlRateLimitPausedError>;
     readonly recordRateLimit: (
       input: RateLimitLease & { readonly retryAt?: number | undefined },
-    ) => Effect.Effect<void>;
+    ) => Effect.Effect<number>;
     readonly recordSuccess: (input: RateLimitLease) => Effect.Effect<void>;
   }
 >()("@t3tools/source-control-core/server/SourceControlRateLimit") {}
@@ -120,39 +120,45 @@ export const make = Effect.gen(function* () {
   )(function* (input) {
     const now = yield* Clock.currentTimeMillis;
     const key = normalizedKey(input, yield* CredentialScope);
-    yield* Ref.update(entries, (current) => {
-      const previous = current.get(key);
-      if (previous !== undefined && previous.generation > input.lease) {
-        if (previous.retryAt <= now && (input.retryAt === undefined || input.retryAt <= now)) {
-          return current;
+    return yield* Ref.modify(
+      entries,
+      (current): readonly [number, ReadonlyMap<string, RateLimitEntry>] => {
+        const previous = current.get(key);
+        if (previous !== undefined && previous.generation > input.lease) {
+          if (previous.retryAt <= now && (input.retryAt === undefined || input.retryAt <= now)) {
+            return [
+              previous.retryAt > now ? previous.retryAt : now + fallbackCooldownMs(1),
+              current,
+            ];
+          }
+          const retryAt =
+            input.retryAt !== undefined && input.retryAt > previous.retryAt
+              ? input.retryAt
+              : previous.retryAt;
+          if (retryAt === previous.retryAt) return [retryAt, current];
+          const next = new Map(current);
+          next.set(key, { ...previous, retryAt });
+          return [retryAt, next];
         }
-        const retryAt =
-          input.retryAt !== undefined && input.retryAt > previous.retryAt
-            ? input.retryAt
-            : previous.retryAt;
-        if (retryAt === previous.retryAt) return current;
-        const next = new Map(current);
-        next.set(key, { ...previous, retryAt });
-        return next;
-      }
 
-      const attempt = (previous?.attempt ?? 0) + 1;
-      const proposedRetryAt =
-        input.retryAt !== undefined && input.retryAt > now
-          ? input.retryAt
-          : now + fallbackCooldownMs(attempt);
-      const retryAt =
-        previous !== undefined && previous.retryAt > now
-          ? Math.max(previous.retryAt, proposedRetryAt)
-          : proposedRetryAt;
-      const next = new Map(current);
-      next.set(key, {
-        attempt,
-        generation: Math.max(previous?.generation ?? 0, input.lease) + 1,
-        retryAt,
-      });
-      return next;
-    });
+        const attempt = (previous?.attempt ?? 0) + 1;
+        const proposedRetryAt =
+          input.retryAt !== undefined && input.retryAt > now
+            ? input.retryAt
+            : now + fallbackCooldownMs(attempt);
+        const retryAt =
+          previous !== undefined && previous.retryAt > now
+            ? Math.max(previous.retryAt, proposedRetryAt)
+            : proposedRetryAt;
+        const next = new Map(current);
+        next.set(key, {
+          attempt,
+          generation: Math.max(previous?.generation ?? 0, input.lease) + 1,
+          retryAt,
+        });
+        return [retryAt, next];
+      },
+    );
   });
 
   const recordSuccess: SourceControlRateLimit["Service"]["recordSuccess"] = Effect.fn(

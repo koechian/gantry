@@ -532,7 +532,10 @@ function toPullRequestErrorWith(
     return new PullRequestOperationError({
       operation,
       detail: error.detail,
-      ...(error.reason === "not-found" ? { reason: "not-found" as const } : {}),
+      ...(error.reason === "not-found" || error.reason === "rate-limited"
+        ? { reason: error.reason }
+        : {}),
+      ...(error.retryAt === undefined ? {} : { retryAt: error.retryAt }),
       cause: error,
     });
   };
@@ -569,14 +572,34 @@ function withRateLimitBackoff(
             effect.pipe(
               Effect.provideService(SourceControlRateLimit.Interactive, allowPaused),
               Effect.tap(() => limits.recordSuccess({ ...key, lease })),
-              Effect.tapError((error) =>
-                error.reason === "rate-limited"
-                  ? limits.recordRateLimit({
+              Effect.catchIf(
+                (error) => error.reason === "rate-limited",
+                (error) =>
+                  limits
+                    .recordRateLimit({
                       ...key,
                       lease,
                       ...(error.retryAt === undefined ? {} : { retryAt: error.retryAt }),
                     })
-                  : Effect.void,
+                    .pipe(
+                      Effect.flatMap((retryAt) =>
+                        Effect.fail(
+                          error.retryAt !== undefined
+                            ? error
+                            : new PullRequestProviderError({
+                                provider: error.provider,
+                                operation: error.operation,
+                                reason: error.reason,
+                                detail: error.detail,
+                                retryAt,
+                                ...(error.accessHint === undefined
+                                  ? {}
+                                  : { accessHint: error.accessHint }),
+                                ...(error.cause === undefined ? {} : { cause: error.cause }),
+                              }),
+                        ),
+                      ),
+                    ),
               ),
             ),
           ),

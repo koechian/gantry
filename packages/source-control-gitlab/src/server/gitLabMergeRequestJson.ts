@@ -27,6 +27,7 @@ import { quoteGitPatchPath } from "@t3tools/shared/gitPatchPath";
 import { decodeJsonResult } from "@t3tools/shared/schemaJson";
 import type {
   ProviderCheck,
+  ProviderChangeRequestSummary,
   ProviderChangeRequestWatchFingerprint,
 } from "@t3tools/source-control-core/server/PullRequestProvider";
 
@@ -258,6 +259,8 @@ export interface GitLabMergeRequestDetail extends GitLabMergeRequestListItem {
   /** Whether target maintainers may push to the source branch. Only set on merge requests from forks. */
   readonly maintainerCanModify?: boolean;
   readonly viewerCanEditMaintainerEdits?: boolean;
+  /** True when the detail read already populated `additions` and `deletions` via GraphQL. */
+  readonly hasDiffStats?: boolean;
 }
 
 function toActor(raw: Schema.Schema.Type<typeof RawUserSchema> | null | undefined) {
@@ -1997,13 +2000,15 @@ export function decodeMergeRequestStatsJson(
 
 /**
  * GitLab lets whoever may change a merge request's metadata set its labels. The labels ride along
- * because GET /merge_requests/:iid ignores `with_labels_details` and so carries no colours.
+ * because GET /merge_requests/:iid ignores `with_labels_details` and so carries no colours, and
+ * `diffStatsSummary` rides along to avoid a separate GraphQL stats call on detail reads.
  */
 export const LABEL_PERMISSION_GRAPHQL_QUERY = `query($fullPath: ID!, $iid: String!) {
   project(fullPath: $fullPath) {
     mergeRequest(iid: $iid) {
       userPermissions { adminMergeRequest }
       labels(first: 100) { nodes { title color description } }
+      diffStatsSummary { additions deletions }
     }
   }
 }`;
@@ -2035,6 +2040,14 @@ const decodeLabelPermission = decodeJsonResult(
                   }),
                 ),
               ),
+              diffStatsSummary: Schema.optional(
+                Schema.NullOr(
+                  Schema.Struct({
+                    additions: Schema.optional(Schema.NullOr(Schema.Int)),
+                    deletions: Schema.optional(Schema.NullOr(Schema.Int)),
+                  }),
+                ),
+              ),
             }),
           ),
         }),
@@ -2046,6 +2059,7 @@ const decodeLabelPermission = decodeJsonResult(
 export interface GitLabLabelPermission {
   readonly viewerCanEditLabels: boolean;
   readonly labels: ReadonlyArray<PullRequestLabel> | null;
+  readonly stats: { readonly additions: number; readonly deletions: number } | null;
 }
 
 export function decodeLabelPermissionJson(
@@ -2056,6 +2070,13 @@ export function decodeLabelPermissionJson(
     return Result.fail(decoded.failure);
   }
   const mergeRequest = decoded.success.data.project?.mergeRequest;
+  const summary = mergeRequest?.diffStatsSummary;
+  const stats =
+    summary != null &&
+    typeof summary.additions === "number" &&
+    typeof summary.deletions === "number"
+      ? { additions: summary.additions, deletions: summary.deletions }
+      : null;
   return Result.succeed({
     viewerCanEditLabels: mergeRequest?.userPermissions.adminMergeRequest === true,
     labels:
@@ -2068,7 +2089,160 @@ export function decodeLabelPermissionJson(
                 : [],
             ),
           ),
+    stats,
   });
+}
+
+/**
+ * Batch summary query for up to 100 merge requests of one project in a single GraphQL request.
+ * Replaces per-MR REST detail + stats + list-state fan-out during background sync and sidebar reads.
+ */
+export const MERGE_REQUEST_SUMMARIES_GRAPHQL_QUERY = `query($fullPath: ID!, $iids: [String!]) {
+  metadata { enterprise }
+  project(fullPath: $fullPath) {
+    mergeRequests(iids: $iids, first: 100) {
+      nodes {
+        ${LIST_STATE_GRAPHQL_FIELDS}
+        title webUrl state draft updatedAt mergedAt closedAt sourceBranch targetBranch
+        conflicts mergeStatusEnum detailedMergeStatus diffHeadSha autoMergeEnabled squashOnMerge
+        author { username name avatarUrl }
+        diffStatsSummary { additions deletions fileCount }
+      }
+    }
+  }
+}`;
+
+const RawGraphqlSummaryNodeSchema = Schema.Struct({
+  ...RawListStateFields,
+  title: Schema.String,
+  webUrl: Schema.String,
+  state: Schema.optional(Schema.NullOr(Schema.String)),
+  draft: Schema.optional(Schema.NullOr(Schema.Boolean)),
+  updatedAt: Schema.String,
+  mergedAt: Schema.optional(Schema.NullOr(Schema.String)),
+  closedAt: Schema.optional(Schema.NullOr(Schema.String)),
+  sourceBranch: Schema.String,
+  targetBranch: Schema.String,
+  conflicts: Schema.optional(Schema.NullOr(Schema.Boolean)),
+  mergeStatusEnum: Schema.optional(Schema.NullOr(Schema.String)),
+  detailedMergeStatus: Schema.optional(Schema.NullOr(Schema.String)),
+  diffHeadSha: Schema.optional(Schema.NullOr(Schema.String)),
+  autoMergeEnabled: Schema.optional(Schema.NullOr(Schema.Boolean)),
+  squashOnMerge: Schema.optional(Schema.NullOr(Schema.Boolean)),
+  author: Schema.optional(
+    Schema.NullOr(
+      Schema.Struct({
+        username: Schema.optional(Schema.NullOr(Schema.String)),
+        name: Schema.optional(Schema.NullOr(Schema.String)),
+        avatarUrl: Schema.optional(Schema.NullOr(Schema.String)),
+      }),
+    ),
+  ),
+  diffStatsSummary: Schema.optional(
+    Schema.NullOr(
+      Schema.Struct({
+        additions: Schema.optional(Schema.NullOr(Schema.Int)),
+        deletions: Schema.optional(Schema.NullOr(Schema.Int)),
+        fileCount: Schema.optional(Schema.NullOr(Schema.Int)),
+      }),
+    ),
+  ),
+});
+
+const RawGraphqlSummariesSchema = Schema.Struct({
+  errors: Schema.optionalKey(Schema.Never),
+  data: Schema.Struct({
+    metadata: RawMetadataSchema,
+    project: Schema.NullOr(
+      Schema.Struct({
+        mergeRequests: Schema.optional(
+          Schema.NullOr(
+            Schema.Struct({
+              nodes: Schema.Array(Schema.Unknown),
+            }),
+          ),
+        ),
+      }),
+    ),
+  }),
+});
+
+const decodeGraphqlSummaries = decodeJsonResult(RawGraphqlSummariesSchema);
+const decodeGraphqlSummaryNode = Schema.decodeUnknownExit(RawGraphqlSummaryNodeSchema);
+
+export function decodeMergeRequestSummariesJson(
+  raw: string,
+): Result.Result<ReadonlyMap<number, ProviderChangeRequestSummary> | null, DecodeFailure> {
+  const decoded = decodeGraphqlSummaries(raw);
+  if (!Result.isSuccess(decoded)) {
+    return Result.fail(decoded.failure);
+  }
+  const project = decoded.success.data.project;
+  if (project == null) return Result.succeed(null);
+  const enterprise = decoded.success.data.metadata?.enterprise;
+  const summaries = new Map<number, ProviderChangeRequestSummary>();
+  for (const entry of project.mergeRequests?.nodes ?? []) {
+    const exit = decodeGraphqlSummaryNode(entry);
+    if (!Exit.isSuccess(exit)) continue;
+    const node = exit.value;
+    const number = Number(node.iid);
+    if (!Number.isSafeInteger(number) || number <= 0) continue;
+    const avatarUrl = trimmed(node.author?.avatarUrl);
+    const detailedMergeStatus = trimmed(node.detailedMergeStatus)?.toLowerCase();
+    const headSha = trimmed(node.diffHeadSha);
+    const listState = toListState(node, enterprise);
+    const autoMerge = node.autoMergeEnabled ?? undefined;
+    summaries.set(number, {
+      number,
+      title: node.title,
+      url: node.webUrl,
+      headBranch: node.sourceBranch,
+      baseBranch: node.targetBranch,
+      state: toState({ state: node.state, merged_at: node.mergedAt }),
+      isDraft: node.draft ?? false,
+      closedAt: trimmed(node.closedAt),
+      mergedAt: trimmed(node.mergedAt),
+      updatedAt: node.updatedAt,
+      author: toActor(
+        node.author == null
+          ? null
+          : {
+              username: node.author.username ?? "",
+              name: node.author.name,
+              avatar_url:
+                avatarUrl == null ? null : (URL.parse(avatarUrl, node.webUrl)?.toString() ?? null),
+            },
+      ),
+      ...(node.diffStatsSummary?.additions == null
+        ? {}
+        : { additions: node.diffStatsSummary.additions }),
+      ...(node.diffStatsSummary?.deletions == null
+        ? {}
+        : { deletions: node.diffStatsSummary.deletions }),
+      ...(node.diffStatsSummary?.fileCount == null
+        ? {}
+        : { changedFiles: node.diffStatsSummary.fileCount }),
+      ...(listState.reviewDecision === undefined
+        ? {}
+        : { reviewDecision: listState.reviewDecision }),
+      checksState: listState.checksState,
+      mergeability: toMergeability({
+        has_conflicts: node.conflicts,
+        merge_status: node.mergeStatusEnum,
+      }),
+      ...(detailedMergeStatus === "need_rebase"
+        ? { rebaseRequired: true }
+        : detailedMergeStatus === "mergeable"
+          ? { rebaseRequired: false }
+          : {}),
+      ...(headSha === null ? {} : { headSha }),
+      ...(autoMerge === undefined ? {} : { autoMergeEnabled: autoMerge }),
+      ...(autoMerge === true && node.squashOnMerge === true
+        ? { autoMergeMethod: "squash" as const }
+        : {}),
+    });
+  }
+  return Result.succeed(summaries);
 }
 
 /**

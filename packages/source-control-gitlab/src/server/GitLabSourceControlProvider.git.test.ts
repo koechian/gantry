@@ -11,6 +11,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as SourceControlHost from "@t3tools/source-control-core/server/SourceControlHost";
+import * as SourceControlRateLimit from "@t3tools/source-control-core/server/SourceControlRateLimit";
 import * as TestSourceControlHost from "@t3tools/source-control-testing/TestSourceControlHost";
 
 import * as GitLabCli from "./GitLabCli.ts";
@@ -63,6 +64,7 @@ it.effect("names a fork merge request's source project from real glab list outpu
               },
             }),
           ),
+          Layer.provide(SourceControlRateLimit.layer),
           Layer.provide(FileSystem.layerNoop({})),
         ),
       ),

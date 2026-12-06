@@ -3,7 +3,10 @@
  * number. Notes, label events, linked merge requests and awards are separate endpoints, joined
  * into the detail.
  */
+import * as Cache from "effect/Cache";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import {
@@ -49,6 +52,8 @@ import {
 const KIND = IssueTrackerKind.make("gitlab");
 /** How many pages of system notes the timeline reads before giving up on the rest. */
 const MAX_ACTIVITY_PAGES = 20;
+const VIEWER_CACHE_TTL = Duration.minutes(10);
+const VIEWER_CACHE_CAPACITY = 64;
 
 const CAPABILITIES: IssueCapabilities = {
   create: true,
@@ -179,6 +184,9 @@ export const make: Effect.Effect<IssueTrackerApi, never, GitLabCli.GitLabCli> = 
         operation,
         reason: reasonFor(error),
         detail: error.detail,
+        ...(error._tag === "GitLabCliRateLimitError" && error.retryAt !== undefined
+          ? { retryAt: error.retryAt }
+          : {}),
         cause: error,
       });
 
@@ -261,22 +269,46 @@ export const make: Effect.Effect<IssueTrackerApi, never, GitLabCli.GitLabCli> = 
       readonly body?: unknown;
     }) => api(input).pipe(Effect.asVoid);
 
+    const viewerCache = yield* Cache.makeWith(
+      (key: string) => {
+        const [cwd, host] = JSON.parse(key) as [string, string];
+        return read({
+          cwd,
+          host,
+          operation: "getViewer",
+          path: "user",
+          decode: decodeViewerJson,
+        }).pipe(
+          Effect.filterOrFail(
+            (login) => login !== null,
+            () => refused("getViewer", "GitLab returned no username for the signed-in account."),
+          ),
+        );
+      },
+      {
+        capacity: VIEWER_CACHE_CAPACITY,
+        timeToLive: (exit) => (Exit.isSuccess(exit) ? VIEWER_CACHE_TTL : Duration.zero),
+      },
+    );
+
     /** The signed-in account; an answer naming nobody is a failure, since every comparison needs a login. */
     const viewer = (input: {
       readonly cwd: string;
       readonly host: string;
       readonly operation: string;
     }): Effect.Effect<string, IssueTrackerError> =>
-      read({
-        cwd: input.cwd,
-        host: input.host,
-        operation: input.operation,
-        path: "user",
-        decode: decodeViewerJson,
-      }).pipe(
-        Effect.filterOrFail(
-          (login) => login !== null,
-          () => refused(input.operation, "GitLab returned no username for the signed-in account."),
+      Cache.get(viewerCache, JSON.stringify([input.cwd, input.host])).pipe(
+        Effect.mapError((error) =>
+          error.operation === input.operation
+            ? error
+            : new IssueTrackerError({
+                tracker: error.tracker,
+                operation: input.operation,
+                reason: error.reason,
+                detail: error.detail,
+                ...(error.retryAt === undefined ? {} : { retryAt: error.retryAt }),
+                ...(error.cause === undefined ? {} : { cause: error.cause }),
+              }),
         ),
       );
 
@@ -488,6 +520,32 @@ export const make: Effect.Effect<IssueTrackerApi, never, GitLabCli.GitLabCli> = 
           })),
         );
       }),
+
+      getIssueLink: (input) =>
+        issuePath(input, "getIssueLink").pipe(
+          Effect.flatMap(({ number }) =>
+            read({
+              cwd: input.cwd,
+              host: input.host,
+              operation: "getIssueLink",
+              path: `projects/${projectPath(input.scope)}/issues?${query([
+                ["iids[]", String(number)],
+                ["per_page", "1"],
+              ])}`,
+              decode: decodeIssueDetailListJson,
+            }).pipe(
+              Effect.filterOrFail(
+                (issue) => issue !== null,
+                () => notFound("getIssueLink"),
+              ),
+              Effect.map((issue) => ({
+                title: issue.title,
+                url: issue.url,
+                displayKey: issue.displayKey,
+              })),
+            ),
+          ),
+        ),
 
       getIssue: (input) =>
         issuePath(input, "getIssue").pipe(
