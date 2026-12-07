@@ -28,6 +28,7 @@ import {
   antigravityUsageEnvironment,
   resolveAntigravityCaBundle,
 } from "./antigravityAuthSupport.ts";
+import { resolveAntigravityUserHome } from "./Drivers/AntigravitySkills.ts";
 import type { AntigravityInstallationError } from "./AntigravityInstallation.ts";
 
 /** The first release with `agy usage`. */
@@ -117,6 +118,7 @@ export const makeAntigravityUsageProbe = Effect.fn("makeAntigravityUsageProbe")(
   readonly profileDirectory: string;
   readonly authMethod: AntigravitySettings["authMethod"];
   readonly environment: NodeJS.ProcessEnv;
+  readonly userHome?: string;
   /** The executable sessions use, held for the duration of the read. */
   readonly executable: Effect.Effect<
     { readonly executablePath: string; readonly version: string | null },
@@ -127,10 +129,11 @@ export const makeAntigravityUsageProbe = Effect.fn("makeAntigravityUsageProbe")(
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-  const caBundlePath = yield* resolveAntigravityCaBundle(
-    yield* HostProcess.Platform,
-    input.environment,
-  );
+  const platform = yield* HostProcess.Platform;
+  const userHome =
+    input.userHome ??
+    resolveAntigravityUserHome(platform, input.environment, yield* HostProcess.HomeDirectory);
+  const caBundlePath = yield* resolveAntigravityCaBundle(platform, input.environment);
   const tokenPath = path.join(input.profileDirectory, "antigravity-acp", "antigravity-oauth-token");
   const usageHome = path.join(input.profileDirectory, "usage-home");
   const usageTokenPath = path.join(
@@ -139,6 +142,30 @@ export const makeAntigravityUsageProbe = Effect.fn("makeAntigravityUsageProbe")(
     "antigravity-cli",
     "antigravity-oauth-token",
   );
+  const usageKeychainsPath = path.join(usageHome, "Library", "Keychains");
+  // macOS Keychain, Windows Credential Manager, and Linux Gemini Enterprise keep OAuth tokens in the OS keyring rather than antigravity-oauth-token.
+  const canUseKeyring =
+    platform === "darwin" || platform === "win32" || input.authMethod === "oauth-business";
+
+  // macOS resolves the login keychain under $HOME/Library/Keychains; linking only Keychains keeps .gemini isolated.
+  const syncDarwinKeychainsLink = Effect.fn("antigravityUsageLimits.syncDarwinKeychainsLink")(
+    function* (enabled: boolean) {
+      if (platform !== "darwin") return;
+      const target = path.join(userHome, "Library", "Keychains");
+      if (!enabled || !(yield* fs.exists(target))) {
+        yield* fs.remove(usageKeychainsPath, { force: true }).pipe(Effect.ignore);
+        return;
+      }
+      const existing = yield* fs.readLink(usageKeychainsPath).pipe(
+        Effect.map((value) => path.resolve(path.dirname(usageKeychainsPath), value)),
+        Effect.orElseSucceed((): string | undefined => undefined),
+      );
+      if (existing === target) return;
+      yield* fs.remove(usageKeychainsPath, { force: true }).pipe(Effect.ignore);
+      yield* fs.makeDirectory(path.dirname(usageKeychainsPath), { recursive: true, mode: 0o700 });
+      yield* fs.symlink(target, usageKeychainsPath);
+    },
+  );
 
   const read = Effect.gen(function* () {
     const checkedAt = DateTime.formatIso(yield* DateTime.now);
@@ -146,7 +173,8 @@ export const makeAntigravityUsageProbe = Effect.fn("makeAntigravityUsageProbe")(
     if (input.authMethod !== "oauth-personal" && input.authMethod !== "oauth-business") {
       return makeUnavailableUsageLimits({ checkedAt, reason: "unsupported" });
     }
-    if (!(yield* fs.exists(tokenPath))) {
+    const hasFileToken = yield* fs.exists(tokenPath);
+    if (!hasFileToken && !canUseKeyring) {
       yield* fs.remove(usageTokenPath, { force: true });
       return makeUnavailableUsageLimits({
         checkedAt,
@@ -165,11 +193,20 @@ export const makeAntigravityUsageProbe = Effect.fn("makeAntigravityUsageProbe")(
         message: UPDATE_MESSAGE,
       });
     }
-    // Copy each time so the read follows the instance's current sign-in, not an older account.
-    yield* fs.makeDirectory(path.dirname(usageTokenPath), { recursive: true, mode: 0o700 });
-    yield* fs.copyFile(tokenPath, usageTokenPath);
-    yield* fs.chmod(usageTokenPath, 0o600);
-    const env = antigravityUsageEnvironment(input.environment, usageHome, caBundlePath);
+    yield* fs.makeDirectory(usageHome, { recursive: true, mode: 0o700 });
+    if (hasFileToken) {
+      yield* syncDarwinKeychainsLink(false);
+      // Copy each time so the read follows the instance's current sign-in, not an older account.
+      yield* fs.makeDirectory(path.dirname(usageTokenPath), { recursive: true, mode: 0o700 });
+      yield* fs.copyFile(tokenPath, usageTokenPath);
+      yield* fs.chmod(usageTokenPath, 0o600);
+    } else {
+      yield* fs.remove(usageTokenPath, { force: true });
+      yield* syncDarwinKeychainsLink(true);
+    }
+    const env = antigravityUsageEnvironment(input.environment, usageHome, caBundlePath, {
+      useFileStorage: hasFileToken,
+    });
     const resolved = yield* resolveSpawnCommand(executable.executablePath, ["usage", "--json"], {
       env,
     });
@@ -230,6 +267,12 @@ export const makeAntigravityUsageProbe = Effect.fn("makeAntigravityUsageProbe")(
       ),
     ),
     // Sign-out removes the copied credential with the instance's own.
-    clear: fs.remove(usageTokenPath, { force: true }).pipe(Effect.ignore),
+    clear: Effect.all(
+      [
+        fs.remove(usageTokenPath, { force: true }).pipe(Effect.ignore),
+        fs.remove(usageKeychainsPath, { force: true }).pipe(Effect.ignore),
+      ],
+      { discard: true },
+    ),
   };
 });

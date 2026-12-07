@@ -1,3 +1,4 @@
+import type { AntigravitySettings } from "@t3tools/contracts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
@@ -58,6 +59,9 @@ const probeWith = Effect.fn("probeWith")(function* (input: {
   readonly script: string;
   readonly version?: string | null;
   readonly signedIn?: boolean;
+  readonly authMethod?: AntigravitySettings["authMethod"];
+  readonly platform?: NodeJS.Platform;
+  readonly userHome?: string;
 }) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -73,16 +77,22 @@ const probeWith = Effect.fn("probeWith")(function* (input: {
   const executablePath = path.join(root, "agy");
   yield* fs.writeFileString(executablePath, `#!/bin/sh\n${input.script}\n`);
   yield* fs.chmod(executablePath, 0o755);
-  const usage = yield* makeAntigravityUsageProbe({
-    profileDirectory,
-    authMethod: "oauth-personal",
-    environment: { PATH: "/usr/bin:/bin" },
-    executable: Effect.succeed({
-      executablePath,
-      version: input.version === undefined ? "1.5.22" : input.version,
-    }),
+  const run = Effect.gen(function* () {
+    const usage = yield* makeAntigravityUsageProbe({
+      profileDirectory,
+      authMethod: input.authMethod ?? "oauth-personal",
+      environment: { PATH: "/usr/bin:/bin" },
+      ...(input.userHome ? { userHome: input.userHome } : {}),
+      executable: Effect.succeed({
+        executablePath,
+        version: input.version === undefined ? "1.5.22" : input.version,
+      }),
+    });
+    return yield* usage.probe;
   });
-  return yield* usage.probe;
+  return yield* input.platform
+    ? run.pipe(Effect.provideService(HostProcess.Platform, input.platform))
+    : run;
 });
 
 // The fake agy is a POSIX shell script.
@@ -170,6 +180,120 @@ describe("Antigravity usage limits", () => {
           ["3p-weekly", "Claude and GPT models · Weekly"],
         ]);
       }).pipe(Effect.scoped),
+    );
+
+    it.effect(
+      "reads macOS Keychain sign-in when no file token exists and unlinks Keychains for file tokens",
+      () =>
+        Effect.gen(function* () {
+          if (yield* HostProcess.isWindows) return;
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-agy-keychain-" });
+          const profileDirectory = path.join(root, "profile");
+          const userHome = path.join(root, "user-home");
+          const keychainsDir = path.join(userHome, "Library", "Keychains");
+          yield* fs.makeDirectory(keychainsDir, { recursive: true });
+          yield* fs.writeFileString(path.join(keychainsDir, "login.keychain-db"), "keychain-data");
+          // Seed a stale copied token to verify keyring mode cleans it up instead of reading it.
+          const staleTokenPath = path.join(
+            profileDirectory,
+            "usage-home",
+            ".gemini",
+            "antigravity-cli",
+            "antigravity-oauth-token",
+          );
+          yield* fs.makeDirectory(path.dirname(staleTokenPath), { recursive: true });
+          yield* fs.writeFileString(staleTokenPath, "stale-token");
+
+          const executablePath = path.join(root, "agy");
+          yield* fs.writeFileString(
+            executablePath,
+            [
+              "#!/bin/sh",
+              `[ "$1 $2" = "usage --json" ] || exit 9`,
+              `if [ -e "$HOME/.gemini/antigravity-cli/antigravity-oauth-token" ]; then`,
+              `  [ ! -L "$HOME/Library/Keychains" ] || exit 11`,
+              `  [ -n "$SSH_CONNECTION" ] || exit 12`,
+              `else`,
+              `  [ -L "$HOME/Library/Keychains" ] || exit 13`,
+              `  [ -f "$HOME/Library/Keychains/login.keychain-db" ] || exit 14`,
+              `  [ -z "$SSH_CONNECTION" ] || exit 15`,
+              `  [ -z "$AGY_ACP_FORCE_FILE_STORAGE" ] || exit 16`,
+              `fi`,
+              `printf '%s' ${shellQuote(JSON.stringify(USAGE_OUTPUT))}`,
+            ].join("\n"),
+          );
+          yield* fs.chmod(executablePath, 0o755);
+
+          const usage = yield* makeAntigravityUsageProbe({
+            profileDirectory,
+            authMethod: "oauth-personal",
+            environment: { PATH: "/usr/bin:/bin" },
+            userHome,
+            executable: Effect.succeed({ executablePath, version: "1.5.25" }),
+          }).pipe(Effect.provideService(HostProcess.Platform, "darwin"));
+
+          const keychainLimits = yield* usage.probe.pipe(
+            Effect.provideService(HostProcess.Platform, "darwin"),
+          );
+          expect(keychainLimits.unavailable).toBeUndefined();
+          expect(keychainLimits.windows.map((window) => window.id)).toEqual([
+            "gemini-5h",
+            "gemini-weekly",
+            "3p-5h",
+          ]);
+          expect(yield* fs.exists(staleTokenPath)).toBe(false);
+
+          // Once a profile file token appears, the Keychains link is removed so the file token stays isolated.
+          const tokenPath = path.join(
+            profileDirectory,
+            "antigravity-acp",
+            "antigravity-oauth-token",
+          );
+          yield* fs.makeDirectory(path.dirname(tokenPath), { recursive: true });
+          yield* fs.writeFileString(tokenPath, "file-token");
+          const fileLimits = yield* usage.probe.pipe(
+            Effect.provideService(HostProcess.Platform, "darwin"),
+          );
+          expect(fileLimits.unavailable).toBeUndefined();
+          expect(yield* fs.exists(path.join(keychainsDir, "login.keychain-db"))).toBe(true);
+        }).pipe(Effect.scoped),
+    );
+
+    it.effect(
+      "requires a profile token for Linux personal sign-in and probes keyring for Enterprise",
+      () =>
+        Effect.gen(function* () {
+          if (yield* HostProcess.isWindows) return;
+          const personal = yield* probeWith({
+            platform: "linux",
+            authMethod: "oauth-personal",
+            signedIn: false,
+            script: "exit 9",
+          });
+          expect(personal.windows).toEqual([]);
+          expect(personal.unavailable).toMatchObject({
+            reason: "unsupported",
+            message: expect.stringContaining("Sign in"),
+          });
+
+          const enterprise = yield* probeWith({
+            platform: "linux",
+            authMethod: "oauth-business",
+            signedIn: false,
+            script: [
+              `[ -z "$SSH_CONNECTION" ] || exit 15`,
+              `printf '%s' ${shellQuote(JSON.stringify(USAGE_OUTPUT))}`,
+            ].join("\n"),
+          });
+          expect(enterprise.unavailable).toBeUndefined();
+          expect(enterprise.windows.map((window) => window.id)).toEqual([
+            "gemini-5h",
+            "gemini-weekly",
+            "3p-5h",
+          ]);
+        }).pipe(Effect.scoped),
     );
 
     it.effect.each([
